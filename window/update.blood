@@ -1,7 +1,7 @@
 /// Updates come only from the user's own releases. They are checked, wait beside the program, and are put in place after it has ended.
 namespace arcwin
 
-pub const VERSION: str = "0.7.0"
+pub const VERSION: str = "0.7.1"
 pub const EXE: str = "blood-archive-desktop.exe"
 priv const CLI: str = "blood-archive.exe"
 priv const FEED: str = "blood-archive.json"

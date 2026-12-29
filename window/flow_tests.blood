@@ -340,7 +340,7 @@ test "the feed of updates" {
     let sum = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     let good = "{\"version\":\"9.0.0\",\"url\":\"$PROJECT/releases/download/v9.0.0/a.zip\",\"sha256hash\":\"$sum\",\"size\":10}"
     assert (try read_feed(good)) is .Ok(.Some(_))
-    assert (try read_feed(good.replace("9.0.0\",\"url", "0.7.0\",\"url"))) is .Ok(.None)
+    assert (try read_feed(good.replace("9.0.0\",\"url", "0.7.1\",\"url"))) is .Ok(.None)
     assert (try read_feed(good.replace("dyeabel", "somebody"))) is .Err(_)
     assert (try read_feed(good.replace("\"size\":10", "\"size\":0"))) is .Err(_)
     assert (try read_feed("<html>")) is .Err(_)
