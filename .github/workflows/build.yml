@@ -1,0 +1,125 @@
+name: Build
+
+# Every push and pull request is built and tested, and the package is kept as an artifact. A pushed tag `v1.2.3` also publishes it as a release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      BLOOD: "0.0.26"
+      BLOOD_SHA: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
+      LLVM: "23.1.7"
+      LLVM_SHA: 525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Read and check the version
+        run: |
+          versions=$(
+            sed -nE 's/^ *version: "([^"]+)".*/\1/p' {app,cli,window}/package.blood
+            sed -nE 's/^@cli\.Command\(.* version: "([^"]+)".*/\1/p' cli/main.blood
+            sed -nE 's/^pub const VERSION: str = "([^"]+)".*/\1/p' window/update.blood
+          )
+          version=$(sort -u <<< "$versions")
+          if [ "$(wc -l <<< "$versions")" != 5 ] || [ "$(wc -l <<< "$version")" != 1 ]; then
+            echo "::error::The five places with the version do not agree:" $versions; exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - id: tools
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .tools
+          key: tools-blood-${{ env.BLOOD }}-llvm-${{ env.LLVM }}
+
+      - name: Fetch Blood and Clang
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .tools/blood .tools/llvm "$RUNNER_TEMP/dl"
+          dl=$(cygpath -u "$RUNNER_TEMP")/dl
+          curl -fsSL --retry 3 -o "$dl/blood.zip" "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-windows-x86_64.zip"
+          curl -fsSL --retry 3 -o "$dl/llvm.tar.zst" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM/clang%2Bllvm-$LLVM-x86_64-pc-windows-msvc.tar.zst"
+          printf '%s  %s\n' "$BLOOD_SHA" "$dl/blood.zip" "$LLVM_SHA" "$dl/llvm.tar.zst" | sha256sum -c
+          unzip -q "$dl/blood.zip" -d .tools/blood
+          # The archive looks back further than zstd allows by itself.
+          zstd -dc --long=31 "$dl/llvm.tar.zst" | tar x -C .tools/llvm --strip-components=1 --wildcards '*/bin/clang.exe' '*/bin/lld-link.exe' '*/lib/clang/*/include/*'
+
+      - name: Build and run the unit tests
+        run: bash tests/both.sh
+
+      - name: Read archives of other programs
+        run: python -I tests/formats.py
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "Blood.Archive-v$env:VERSION-windows-x64-portable.zip"
+          New-Item -ItemType Directory out, portable | Out-Null
+          # The names of the files and of the feed are those that window/update.blood looks for.
+          Copy-Item blood-archive.exe, blood-archive-desktop.exe, README.md, LICENSE portable
+          # The empty data folder makes the unpacked copy portable: its settings stay in it, and it can update itself.
+          New-Item -ItemType Directory portable\data | Out-Null
+          [IO.Compression.ZipFile]::CreateFromDirectory("$pwd\portable", "$pwd\out\$name")
+          $zip = Get-Item "out\$name"
+          $sha = (Get-FileHash $zip).Hash.ToLower()
+          [ordered]@{
+            version    = $env:VERSION
+            url        = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION/$name"
+            sha256hash = $sha
+            size       = $zip.Length
+          } | ConvertTo-Json | Set-Content out\blood-archive.json
+          Get-Content out\blood-archive.json
+          # Unix line ends, or `sha256sum -c` looks for a file with a carriage return in the name.
+          "$sha  $name`n" | Set-Content -NoNewline out\SHA256SUMS.txt
+
+      - name: Unpack the package with the program in it
+        run: |
+          portable/blood-archive.exe --version
+          portable/blood-archive.exe extract out/*.zip -o unpacked
+          diff -r portable unpacked
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-x64
+          path: out/
+          if-no-files-found: error
+
+  # Only this job may write to the repository, and it runs nothing that was built.
+  publish:
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: windows-x64
+          path: out
+      - run: gh release create "$GITHUB_REF_NAME" out/* --verify-tag --generate-notes --title "Blood.Archive ${GITHUB_REF_NAME#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

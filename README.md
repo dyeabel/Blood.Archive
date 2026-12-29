@@ -86,7 +86,9 @@ Creating works the other way round: a file is cut into pieces that all threads p
 
 ## Try it
 
-There is no release to download yet, so you build it yourself. Nothing gets installed.
+Take the portable ZIP from the [latest release](https://github.com/dyeabel/Blood.Archive/releases/latest) and unpack it anywhere. Nothing gets installed.
+
+Or build it yourself:
 
 1. Unpack `blood-0.0.26-windows-x86_64.zip` from [Blood's releases](https://github.com/anomalyco/blood/releases/tag/v0.0.26) so that `.tools/blood/bin/blood.exe` exists.
 2. Put Clang 23 into `.tools/llvm`, so that `.tools/llvm/bin` holds `clang.exe` and `lld-link.exe`. The Windows SDK is needed as well.
