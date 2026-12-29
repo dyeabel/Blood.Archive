@@ -1,0 +1,110 @@
+/// The mouse and the keyboard on the drawn window, at the places where things are.
+namespace arcwin
+
+priv fn show(s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
+
+priv fn heed(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { update(mut s, move m, mut c); c }
+
+priv fn paint(mut w: ui.Scene<Msg>, s: State) { let sh = ui.FakeShell {}; w.invalidate(); let _ = w.step_with(s, mut sh, ui.OutlineText {}, show) }
+
+priv fn feed(mut w: ui.Scene<Msg>, mut s: State, i: ui.Input) { w.input_with(mut s, i, show, heed); paint(mut w, s) }
+
+priv fn press(mut w: ui.Scene<Msg>, mut s: State, x: f32, y: f32) {
+    feed(mut w, mut s, .Move { x, y })
+    feed(mut w, mut s, .Down { x, y })
+    feed(mut w, mut s, .Up { x, y })
+}
+
+/// The middle of something on the screen.
+priv fn hit(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id) {
+    let .Some(i) = w.slab.shown.find(id) else { assert false; return }
+    let r = w.slab.shown.presented[i]
+    press(mut w, mut s, r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+priv fn picked(s: State) -> str { if s.single() is .Some(i) { s.rows[i].name.clone() } else { "${s.marks}" } }
+
+test "clicks and keys in the window" {
+    provide { std.sys.Clock.Live } {
+        let s = State {}
+        show_scene(mut s, "main")
+        s.arrange()
+        s.wishes.clear()
+        s.width = 1080.0
+        s.height = 700.0
+        let w = ui.Scene.open<Msg>(4096, 1080.0, 700.0)
+        paint(mut w, s)
+        // LICENSE is in the fourth row.
+        press(mut w, mut s, 200.0, 248.0)
+        assert picked(s) == "LICENSE"
+        feed(mut w, mut s, .Key { key: .Down })
+        assert picked(s) == "notes 2026.txt"
+        feed(mut w, mut s, .Key { key: .End, mods: ui.Mods { shift: true } })
+        assert s.marks == 5
+        feed(mut w, mut s, .Key { key: .Home })
+        assert picked(s) == "assets"
+        feed(mut w, mut s, .Key { key: .Enter })
+        s.arrange()
+        paint(mut w, s)
+        assert s.rows.len() == 1 && s.rows[0].name == "theme.json"
+        feed(mut w, mut s, .Key { key: .Backspace })
+        s.arrange()
+        paint(mut w, s)
+        assert picked(s) == "assets"
+        // The toolbar, and a dialog that Escape closes.
+        hit(mut w, mut s, ui.key("all").child("main").child("top").child("delete"))
+        assert s.dialog is .Delete { .. }
+        feed(mut w, mut s, .Key { key: .Escape })
+        assert s.dialog is .None
+        // The menu of the right side.
+        press(mut w, mut s, 1052.0, 28.0)
+        assert s.menu is .More
+        feed(mut w, mut s, .Key { key: .Escape })
+        assert s.menu is .None
+        // A path is typed, not run as shortcuts.
+        press(mut w, mut s, 980.0, 79.0)
+        feed(mut w, mut s, .Commit { text: "set" })
+        assert s.filter.value == "set"
+    }
+}
+
+test "a dialog that no click opened gets the keyboard" {
+    provide { std.sys.Clock.Live } {
+        let s = State {}
+        show_scene(mut s, "password")
+        s.arrange()
+        s.secret = ""
+        s.width = 1080.0
+        s.height = 700.0
+        let w = ui.Scene.open<Msg>(4096, 1080.0, 700.0)
+        paint(mut w, s)
+        s.wishes.clear()
+        s.focus = .Some(SECRET)
+        // Any message brings it, here that of the button with the eye.
+        hit(mut w, mut s, ui.key("all").child("dialog").child("down").child("across").child("panel").child("body").child("secret").child("eye"))
+        assert s.focus is .None
+        feed(mut w, mut s, .Commit { text: "ab" })
+        assert s.secret == "ab"
+    }
+}
+
+test "a password is typed but not shown" {
+    provide { std.sys.Clock.Live } {
+        let s = State {}
+        show_scene(mut s, "password")
+        s.arrange()
+        s.secret = ""
+        s.width = 1080.0
+        s.height = 700.0
+        let w = ui.Scene.open<Msg>(4096, 1080.0, 700.0)
+        paint(mut w, s)
+        press(mut w, mut s, 520.0, 341.0)
+        feed(mut w, mut s, .Commit { text: "ab" })
+        feed(mut w, mut s, .Commit { text: "c" })
+        feed(mut w, mut s, .Key { key: .Backspace })
+        assert s.secret == "ab"
+        s.wishes.clear()
+        feed(mut w, mut s, .Key { key: .Enter })
+        assert s.dialog is .None && s.wishes.any({ x => x is .Start { .. } })
+    }
+}

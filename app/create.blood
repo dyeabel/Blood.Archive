@@ -1,0 +1,116 @@
+/// Packing files and folders into a new archive.
+namespace arc
+
+pub struct CreateOptions {
+    pub overwrite: bool = false
+    /// `.None` takes it from the name of the archive.
+    pub format: Option<Format> = .None
+    pub pack: PackOptions = PackOptions {}
+    /// Cuts the archive into parts of this size.
+    pub part_size: Option<u64> = .None
+    /// Reads the finished archive and compares it with the files.
+    pub verify: bool = false
+}
+
+pub const CHUNK: u64 = 1_048_576
+
+/// Packs `inputs` into `archive`; its extension decides the format.
+pub fn create(archive: str, inputs: Vec<str>, opts: CreateOptions) -> Report needs { Host, Watch, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Failed } {
+    let kind: Format = opts.format ?? format_by_name(archive) ?? fail Failed { message: "the name of the archive does not tell its format" }
+    if opts.pack.password is .Some(_) && !(kind is .Zip | .SevenZip) { fail Failed { message: "only .zip and .7z archives can have a password" } }
+    // The older archive must not get into the new one.
+    let own: Option<std.sys.FileId> = match kind_at(archive)? {
+        .None => .None,
+        .Some(.File) if opts.overwrite => (std.sys.Fs.lstat(archive) catch { e => fail io_failed(e) }).file_id(),
+        .Some(.File) => fail Failed { message: "${printable(archive)} exists already" },
+        .Some(_) => fail Failed { message: "${printable(archive)} is not a file" },
+    }
+    let report = Report {}
+    let items = gather(inputs, own, mut report)?
+    if kind is .Gz | .Zst | .Xz | .Bz2 && (items.len() != 1 || items[0].folder) { fail Failed { message: "this format holds only one file; use a compressed .tar for more" } }
+    let out = NewFile.create(archive)?
+    out.part_size = opts.part_size
+    let copy = if opts.verify { items.clone() } else { [] }
+    let failed: Option<Failed> = try {
+        fill_archive(kind, out, items, opts.pack, mut report)?
+        // An archive that is to be replaced is still in its place, and stays there if this fails.
+        if opts.verify {
+            let bad = compare(out.temps(), copy, OpenOptions { password: opts.pack.password.clone() })?
+            for name in bad { report.skip(name, "it changed while it was packed") }
+            if !bad.is_empty() { fail Failed { message: "not every input is safely in the archive: ${printable(bad[0])} differs" } }
+        }
+        .None
+    } catch { e => .Some(e) }
+    if failed is .Some(e) {
+        NewFile.abort(move out)
+        fail Failed { message: e.message.clone() }
+    }
+    NewFile.commit(move out)?
+    report
+}
+
+/// Everything to pack, each folder before its content.
+pub fn gather(inputs: Vec<str>, own: Option<std.sys.FileId>, mut report: Report) -> Vec<Item> needs { Watch, std.sys.Fs } fails { Failed } {
+    let items: Vec<Item> = []
+    let names: Set<str> = Set.new<str>()
+    let open: Vec<(str, str)> = []
+    for input in inputs {
+        let full = std.sys.Fs.resolve(input) catch { e => fail io_failed(e) }
+        let name = std.path.file_name_in(std.path.host_flavor(), full) catch { NotFound => fail Failed { message: "${printable(input)}: a whole disk cannot be packed" } }
+        open.push((full, name))
+        while (try open.pop()) is .Ok((path, name)) {
+            let st = std.sys.Fs.lstat(path) catch { e => fail io_failed(e) }
+            if own is .Some(id) && st.file_id() == .Some(id) { continue }
+            if !(st.kind is .File | .Dir) {
+                report.skip(path, "links and special files are not packed")
+                continue
+            }
+            if !names.insert(std.text.lower(name)) { fail Failed { message: "two files would be named ${printable(name)}" } }
+            let folder = st.kind is .Dir
+            if folder {
+                let found = std.sys.Fs.list_lossless(path) catch { e => fail io_failed(e) }
+                for bad in found.invalid { report.skip("$path/${std.text.from_utf8_lossy(bad)}", "the name is not valid Unicode") }
+                // The last one pushed is packed first.
+                for i in 0..found.entries.len() {
+                    let child = found.entries[found.entries.len() - 1 - i].name.clone()
+                    open.push((std.path.join_in(std.path.host_flavor(), path, child), "$name/$child"))
+                }
+            }
+            items.push(Item { path, name, folder, size: st.len, modified: st.modified })
+        }
+    }
+    items
+}
+
+/// Writes a whole new archive into `out`.
+pub fn fill_archive(kind: Format, out: NewFile, move items: Vec<Item>, o: PackOptions, mut report: Report) needs { Watch, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Failed } {
+    match kind {
+        .Zip => {
+            let z = ZipOut.new()
+            z.add(out, items, o, mut report)?
+            z.close(out, [])?
+        },
+        .SevenZip => {
+            let z = SevenOut.new(o)
+            z.add(out, items, o, mut report)?
+            z.close(out, o.password is .Some(_))?
+        },
+        _ => {
+            let method = kind.outer() ?? .Stored
+            let total: u64 = 0
+            for i in items {
+                total += i.size + 1024
+                if i.folder { continue }
+                report.files += 1
+                report.bytes += i.size
+            }
+            let alone = kind is .Gz | .Zst | .Xz | .Bz2
+            let time: Option<std.time.Timestamp> = if alone { .Some(items[0].modified) } else { .None }
+            let s = Supply.new(items, !alone)
+            // Nothing is read from it: only changes have an old archive.
+            let none = Disk.none()
+            defer Disk.close(move none)
+            write_stream(out, method, mut s, none, total, time, o)?
+        },
+    }
+}

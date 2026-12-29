@@ -1,0 +1,48 @@
+/// The window with something in it, for pictures and for a look at every dialog.
+namespace arcwin
+
+pub fn show_scene(mut s: State, name: str) {
+    s.dark = !name.ends_with("-light")
+    s.scene = true
+    s.updates = false
+    let what = name.replace("-light", "")
+    let things: Vec<Thing> = []
+    let time: i64 = 1_798_538_400_000_000_000
+    let files: Vec<(str, u64, u64)> = [
+        ("docs/guide.md", 18_432, 6_120), ("docs/pictures/window.png", 412_880, 409_100), ("src/main.blood", 24_117, 7_902), ("src/window/view.blood", 38_004, 10_330), ("src/window/forms.blood", 29_870, 8_015),
+        ("assets/theme.json", 2_310, 640), ("setup.exe", 5_914_624, 5_702_113), ("photos.zip", 88_121_404, 88_140_020), ("README.md", 7_340, 3_022), ("LICENSE", 1_084, 640), ("notes 2026.txt", 940, 512), ("table.csv", 1_204_551, 288_400),
+    ]
+    for (n, size, packed) in files {
+        things.push(Thing { name: n.clone(), folder: false, size, packed, time: time - size.to_i64() * 90_000_000, crc: .Some(0x5a21_8f03), method: "LZMA2", locked: false, problem: "" })
+    }
+    let list = Listing { archive: "D:\\Projects\\release-0.7.0.7z", format: "7z", can_change: true, things, warnings: [], weight: 94_600_100 }
+    s.folder = ""
+    if what != "disk" { s.shelves.push(Shelf { list, password: "", names: .Auto }); s.wanted = "setup.exe" }
+    let order = Order { job: .Extract { archive: "D:\\Projects\\release-0.7.0.7z", into: .Here, dest: "D:\\Projects", only: [], existing: .Fail, unlimited: false } }
+    let inputs: Vec<str> = ["D:\\Projects\\report.docx", "D:\\Projects\\photos", "D:\\Projects\\table.xlsx"]
+    match what {
+        "create" => { s.inputs = inputs; s.plan = Plan { format: .SevenZip }; s.more = true; s.secret = "secret"; s.dialog = .Create },
+        "several" => {
+            s.parcels = [Parcel { archive: "D:\\Downloads\\music.rar", done: true, result: "Extracted 14 files (96.2 MB)" }, Parcel { archive: "D:\\Downloads\\old.zip", result: "A password is needed" }, Parcel { archive: "D:\\Downloads\\tools.7z" }]
+            s.dialog = .Several { password: false }
+        },
+        "password" => { s.secret = "hunter22"; s.dialog = .Password { order, wrong: true } },
+        "exists" => s.dialog = .Exists { order, name: "D:\\Projects\\setup.exe" },
+        "large" => s.dialog = .TooLarge { order },
+        "rename" => { s.text.set("setup.exe"); s.dialog = .Rename { path: "setup.exe", disk: true } },
+        "delete" => s.dialog = .Delete { paths: ["docs", "setup.exe"], disk: false },
+        "add" => s.dialog = .Add { inputs, mode: .Sync },
+        "risky" => s.dialog = .Risky { path: "setup.exe", disk: false },
+        "names" => s.dialog = .Names,
+        "sums" => s.dialog = .Sums { rows: [SumRow { path: "D:\\Projects\\setup.exe", size: 5_914_624, crc: "5a218f03", sha: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", problem: "" }] },
+        "notes" => s.dialog = .Notes { title: "Not Everything Went Well", lines: ["../evil.txt: the name leads out of the folder", "docs/a.txt: the checksum differs"] },
+        "leaving" => s.dialog = .Leaving,
+        "settings" => { s.in_types = true; s.dialog = .Settings },
+        "about" => s.dialog = .About,
+        "menu" => { s.menu = .Row; s.menu_x = 320.0; s.menu_y = 260.0 },
+        "more" => { s.menu = .More; s.menu_x = 1030.0; s.menu_y = 50.0 },
+        "work" => { s.busy = true; s.task = "Extracting release-0.7.0.7z"; s.total = 95_000_000; s.done = 41_000_000; s.rate = "212 MB/s" },
+        "quick" => { s.quick = true; s.quick_title = "Extracting"; s.busy = true; s.task = "Extracting release-0.7.0.7z"; s.total = 95_000_000; s.done = 41_000_000; s.results = [("music.rar", "Extracted 14 files (96.2 MB) to D:\\Downloads", true), ("old.zip", "Wrong password", false)] },
+        _ => {},
+    }
+}

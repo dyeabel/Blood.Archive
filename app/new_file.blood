@@ -1,0 +1,92 @@
+/// A file that gets its name only when it is complete. It may be cut into parts: `name.001`, `name.002` and so on.
+namespace arc
+
+pub linear struct NewFile {
+    fd: std.os.Fd
+    temp: std.path.OsPath
+    path: str
+    pub part_size: Option<u64>
+}
+
+pub fn NewFile.create(path: str) -> NewFile needs { Watch, std.sys.Fs } fails { Failed } {
+    let (temp, fd) = std.sys.AtomicFile.into_parts(std.sys.AtomicFile.create(path, 420) catch { e => fail io_failed(e) })
+    NewFile { fd: move fd, temp, path: path.clone(), part_size: .None }
+}
+
+/// The name of part `k` while it is written; the first one is `fd`.
+priv fn NewFile.temp_part(f: NewFile, k: u64) -> str {
+    let first = std.text.from_utf8_lossy(f.temp.view_of())
+    if k == 1 { first } else { "$first.$k" }
+}
+
+pub fn NewFile.write(f: NewFile, at: u64, bytes: [u8]) needs { Watch, std.sys.Fs } fails { Failed } {
+    let .Some(size) = f.part_size else { return write_all_at(f.fd, at, bytes)? }
+    let done: u64 = 0
+    while done < bytes.len() {
+        let k = (at + done) / size
+        let from = at + done - k * size
+        let n = std.num.min(bytes.len() - done, size - from)
+        if k == 0 {
+            write_all_at(f.fd, from, bytes[done..done + n])?
+        } else {
+            let fd = std.sys.Fs.open(f.temp_part(k + 1), std.sys.OpenHow.ReadWriteCreate) catch { e => fail io_failed(e) }
+            defer std.sys.Fs.close_quiet(move fd)
+            write_all_at(fd, from, bytes[done..done + n])?
+        }
+        done += n
+    }
+}
+
+priv fn write_all_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { Watch, std.sys.Fs } fails { Failed } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()]) catch { e => fail io_failed(e) }
+        if n == 0 { fail Failed { message: "the disk does not take more data" } }
+        done += n
+    }
+}
+
+/// The files that were written so far, in their order.
+pub fn NewFile.temps(f: NewFile) -> Vec<str> needs { Watch, std.sys.Fs } {
+    let out: Vec<str> = [f.temp_part(1)]
+    if f.part_size is .Some(_) {
+        while (try std.sys.Fs.exists(f.temp_part(out.len() + 1))) is .Ok(true) { out.push(f.temp_part(out.len() + 1)) }
+    }
+    out
+}
+
+/// A time that cannot be set is not worth losing the file for.
+pub fn NewFile.set_time(f: NewFile, value: std.time.Timestamp) needs { Watch, std.sys.Fs } {
+    let _ = try std.sys.Fs.set_times_fd(f.fd, std.sys.FileTime.Omit, std.sys.FileTime.At { value })
+}
+
+pub fn NewFile.abort(move f: NewFile) needs { Watch, std.sys.Fs } {
+    let temps = f.temps()
+    let NewFile { fd, temp: _, path: _, part_size: _ } = move f
+    std.sys.Fs.close_quiet(move fd)
+    for t in temps { let _ = try std.sys.Fs.remove(t) }
+}
+
+/// Gives the file its name. An archive that fits into one part does not get a number.
+pub fn NewFile.commit(move f: NewFile) needs { Watch, std.sys.Fs } fails { Failed } {
+    let temps = f.temps()
+    let NewFile { fd, temp: _, path, part_size: _ } = move f
+    try {
+        std.sys.Fs.close(move fd)?
+        for k in 0..temps.len() {
+            let name = if temps.len() == 1 { path.clone() } else { part_name(path, k + 1) }
+            std.sys.Fs.rename_os(std.path.OsPath.from_str(temps[k]), std.path.OsPath.from_str(name))?
+        }
+        // Parts of an older and longer archive would be taken for parts of this one.
+        let k = temps.len() + 1
+        while temps.len() > 1 && std.sys.Fs.exists(part_name(path, k))? {
+            std.sys.Fs.remove(part_name(path, k))?
+            k += 1
+        }
+    } catch {
+        e => {
+            for t in temps { let _ = try std.sys.Fs.remove(t) }
+            fail io_failed(e)
+        },
+    }
+}

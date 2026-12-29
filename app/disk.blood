@@ -1,0 +1,110 @@
+/// The file of an archive, or all the parts it was split into, as one row of bytes.
+namespace arc
+
+pub struct Part { pub path: str, pub at: u64, pub len: u64 }
+
+pub linear struct Disk {
+    fd: Option<std.os.Fd>
+    /// All parts; the first one is what `fd` reads.
+    pub parts: Vec<Part>
+}
+
+/// Opens `path`. For one part of a split archive (`name.zip.001`) all of them are taken.
+pub fn Disk.open(path: str) -> Disk needs { Watch, std.sys.Fs } fails { Failed } { Disk.open_all(split_parts(path)?)? }
+
+pub fn Disk.open_all(paths: Vec<str>) -> Disk needs { Watch, std.sys.Fs } fails { Failed } {
+    let parts: Vec<Part> = []
+    let at: u64 = 0
+    for p in paths {
+        let len = (std.sys.Fs.stat(p) catch { e => fail io_failed(e) }).len
+        parts.push(Part { path: p.clone(), at, len })
+        at += len
+    }
+    let fd = std.sys.Fs.open(paths[0], std.sys.OpenHow.Read) catch { e => fail io_failed(e) }
+    Disk { fd: .Some(move fd), parts }
+}
+
+pub fn Disk.close(move d: Disk) needs { Watch, std.sys.Fs } {
+    let Disk { fd, parts: _ } = move d
+    match move fd {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => (),
+    }
+}
+
+/// Stands in where there is no archive to read.
+pub fn Disk.none() -> Disk { Disk { fd: .None, parts: [Part { path: "", at: 0, len: 0 }] } }
+
+pub fn Disk.paths(d: Disk) -> Vec<str> { d.parts.map({ p => p.path.clone() }) }
+
+pub fn Disk.size(d: Disk) -> u64 {
+    let last = d.parts[d.parts.len() - 1]
+    last.at + last.len
+}
+
+/// Appends up to `len` bytes; fewer only at the end.
+pub fn Disk.read(d: Disk, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { Watch, std.sys.Fs } fails { Failed } {
+    step(0)?
+    let done: u64 = 0
+    let .Some(fd) = d.fd else { return 0 }
+    if d.parts.len() == 1 { return read_some(fd, at, len, mut into)? }
+    for k in 0..d.parts.len() {
+        let p = d.parts[k]
+        if done == len || at + done < p.at || at + done >= p.at + p.len { continue }
+        let from = at + done - p.at
+        let n = std.num.min(len - done, p.len - from)
+        if k == 0 {
+            done += read_some(fd, from, n, mut into)?
+        } else {
+            let other = std.sys.Fs.open(p.path, std.sys.OpenHow.Read) catch { e => fail io_failed(e) }
+            defer std.sys.Fs.close_quiet(move other)
+            done += read_some(other, from, n, mut into)?
+        }
+    }
+    done
+}
+
+priv fn read_some(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { Watch, std.sys.Fs } fails { Failed } {
+    let done: u64 = 0
+    while done < len {
+        let got = std.sys.Fs.read_at(fd, at + done, len - done, mut into) catch { e => fail io_failed(e) }
+        if got == 0 { break }
+        done += got
+    }
+    done
+}
+
+/// Exactly `len` bytes.
+pub fn Disk.exact(d: Disk, at: u64, len: u64, mut into: std.bytes.Bytes) needs { Watch, std.sys.Fs } fails { Failed } {
+    into.clear()
+    if at > d.size() || len > d.size() - at || d.read(at, len, mut into)? < len { fail ends_early() }
+}
+
+pub fn ends_early() -> Failed { Failed { message: "the archive ends too early" } }
+
+/// `name.zip` and the number of the part, for `name.zip.001`.
+pub fn part_of(path: str) -> Option<(str, u64)> {
+    let n = path.len()
+    if n < 5 || path.byte(n - 4) != '.' { return .None }
+    let v: u64 = 0
+    for i in n - 3..n {
+        let c = path.byte(i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    if v == 0 { .None } else { .Some((path[0..n - 4].clone(), v)) }
+}
+
+pub fn part_name(whole: str, k: u64) -> str {
+    let digits = "$k"
+    while digits.len() < 3 { digits = "0$digits" }
+    "$whole.$digits"
+}
+
+/// All parts of the archive that `path` belongs to, or `path` alone.
+pub fn split_parts(path: str) -> Vec<str> needs { Watch, std.sys.Fs } fails { Failed } {
+    let .Some((whole, _)) = part_of(path) else { return [path.clone()] }
+    let out: Vec<str> = []
+    while kind_at(part_name(whole, out.len() + 1))? is .Some(.File) { out.push(part_name(whole, out.len() + 1)) }
+    if out.contains(path) { out } else { [path.clone()] }
+}

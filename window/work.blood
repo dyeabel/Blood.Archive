@@ -1,0 +1,294 @@
+/// The threads behind the window. Each of them takes one task after another and answers through a channel.
+namespace arcwin
+
+pub enum Task {
+    Folder { path: str, hidden: bool }
+    Order { order: Order, temp: str, rar: str }
+    Update { folder: str, asked: bool, curl: str }
+}
+
+/// One thread. It ends when its channel is closed.
+pub fn worker(tasks: std.sync.Channel<Task>, answers: std.sync.Channel<Answer>, counter: std.sync.Shared<arc.Counter>) needs { Desk, arc.Host, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    while (try tasks.recv()) is .Ok(task) {
+        match task {
+            .Folder { path, hidden } => tell(answers, read_folder(path, hidden)),
+            .Order { order, temp, rar } => {
+                let a: Answer = provide { arc.Watch.Count(counter) } { try { run_order(order, temp, rar, answers)? } catch { e => .Failed { order: order.clone(), why: e.message.clone() } } }
+                tell(answers, a)
+            },
+            .Update { folder, asked, curl } => {
+                provide { arc.Watch.Count(counter) } { update_lane(folder, asked, curl, tasks, answers) }
+            },
+        }
+    }
+}
+
+pub fn tell(answers: std.sync.Channel<Answer>, a: Answer) needs { Desk } {
+    let _ = answers.send(a.clone())
+    Desk.wake()
+}
+
+priv fn read_folder(path: str, hidden: bool) -> Answer needs { Desk, std.sys.Fs } {
+    if path.is_empty() {
+        let rows: Vec<Row> = []
+        for s in Desk.spots() {
+            let r = Row { name: s.name.clone(), path: s.path.clone(), folder: true, kind: s.kind.clone(), fixed: true }
+            // The columns tell how full a drive is.
+            if s.total > 0 { r.size = s.total; r.packed = s.free }
+            rows.push(r)
+        }
+        return .Folder { folder: "", rows, problem: "" }
+    }
+    let list = std.sys.Fs.list(path) catch { e => return .Folder { folder: path.clone(), rows: [], problem: "This folder cannot be read: ${arc.printable("$e")}" } }
+    let rows: Vec<Row> = []
+    for e in list {
+        let full = joined(path, e.name)
+        if !hidden && Desk.hidden(full) { continue }
+        let folder = e.kind is .Dir
+        let r = Row { name: e.name.clone(), path: full.clone(), folder, kind: kind_of(e.name, folder) }
+        if e.kind is .Symlink {
+            r.kind = "Link"
+            if (try std.sys.Fs.stat(full)) is .Ok(st) { r.folder = st.kind is .Dir; r.size = if r.folder { arc.NONE } else { st.len }; r.time = st.modified.ns }
+        } else if (try std.sys.Fs.lstat(full)) is .Ok(st) {
+            if !folder { r.size = st.len }
+            r.time = st.modified.ns
+        }
+        rows.push(r)
+    }
+    .Folder { folder: path.clone(), rows, problem: "" }
+}
+
+priv fn method_name(m: arc.Method) -> str {
+    match m {
+        .Stored => "Stored", .Deflate => "Deflate", .Deflate64 => "Deflate64", .Bzip2 => "BZip2", .Lzma => "LZMA", .Lzma2 => "LZMA2",
+        .Zstd => "Zstandard", .Gzip => "Deflate", .Xz => "LZMA2", .Ppmd => "PPMd",
+    }
+}
+
+fn read_listing(archive: str, o: arc.OpenOptions) -> Listing needs { arc.Host, arc.Watch, std.sys.Fs, std.sys.Clock } fails { arc.Failed } {
+    let a = arc.Archive.open(archive, o)?
+    defer arc.Archive.close(move a)
+    let things: Vec<Thing> = []
+    for e in a.index.entries {
+        things.push(Thing {
+            name: e.name.replace("\\", "/"), folder: e.folder, size: e.size, packed: e.packed, time: match e.modified { .Some(t) => t.ns, .None => 0 },
+            crc: e.crc, method: if e.folder { "" } else if e.link || e.hard { "Link to ${e.target}" } else { method_name(e.method) }, locked: !(e.lock is .None), problem: e.problem.clone(),
+        })
+    }
+    Listing { archive: archive.clone(), format: a.index.format.label(), can_change: a.index.format.can_change() && arc.part_of(archive) is .None, things, warnings: a.index.warnings.clone(), weight: a.disk.size() }
+}
+
+/// `path`, or `path (2)` and so on when there is something already.
+fn free_path(path: str) -> str needs { std.sys.Fs } {
+    let out = path.clone()
+    let n: u64 = 2
+    while (try std.sys.Fs.lstat(out)) is .Ok(_) { out = "$path ($n)"; n += 1 }
+    out
+}
+
+/// Whether everything in the archive is in one file or folder at its top.
+fn one_at_top(archive: str, o: arc.OpenOptions) -> bool needs { arc.Host, arc.Watch, std.sys.Fs, std.sys.Clock } fails { arc.Failed } {
+    let a = arc.Archive.open_quick(archive, o)?
+    defer arc.Archive.close(move a)
+    let first = ""
+    for e in a.index.entries {
+        let parts = arc.plain_name(e.name).split("/")
+        if parts.is_empty() || parts[0].is_empty() { continue }
+        if first.is_empty() { first = parts[0].clone() } else if first != parts[0] { return false }
+    }
+    true
+}
+
+fn told(r: arc.Report, what: str) -> str {
+    let left = if r.left > 0 { ", left ${r.left} that existed" } else { "" }
+    let skipped = if r.skipped > 0 { ", skipped ${r.skipped}" } else { "" }
+    let size = if r.bytes > 0 { " (${arc.human(r.bytes)})" } else { "" }
+    "$what ${count(r.files, "file", "files")}$size$left$skipped"
+}
+
+fn notes_of(r: arc.Report) -> Vec<str> {
+    let out = r.notes.clone()
+    if r.skipped > r.notes.len() { out.push("and ${r.skipped - r.notes.len()} more") }
+    out
+}
+
+fn most(unlimited: bool) -> Option<u64> { if unlimited { .Some(std.u64.MAX) } else { .None } }
+
+fn run_order(order: Order, temp: str, rar: str, answers: std.sync.Channel<Answer>) -> Answer needs { Desk, arc.Host, arc.Watch, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } fails { arc.Failed } {
+    let open = arc.OpenOptions { password: if order.password.is_empty() { .None } else { .Some(order.password.clone()) }, names: order.names }
+    match order.job {
+        .Open { archive, .. } => .Opened { order: order.clone(), list: read_listing(archive, open)? },
+        .Extract { archive, into, dest, only, existing, unlimited } => {
+            let own = joined(dest, arc.folder_name(leaf(archive)))
+            let to = match into { .Here => dest.clone(), .Folder => own, .Smart => if one_at_top(archive, open)? { dest.clone() } else { own } }
+            let r = arc.extract(archive, arc.ExtractOptions { dest: to.clone(), existing, only: only.clone(), limit: most(unlimited), open })?
+            .Done { order: order.clone(), text: "${told(r, "Extracted")} to $to", notes: notes_of(r), list: .None }
+        },
+        .Edit { archive, change, level } => {
+            let r = arc.edit(archive, change, open, arc.PackOptions { level })?
+            let what = match change { .Add { .. } => "Added", .Delete { .. } => "Deleted", .Rename { .. } => "Renamed", .Replace { .. } => "Saved" }
+            let list: Option<Listing> = try { .Some(read_listing(archive, open)?) } catch { _ => .None }
+            let text = if change is .Rename { from, to } { "Renamed ${leaf(from)} to ${leaf(to)}" } else if change is .Replace { name, .. } { "Saved ${leaf(name)} into ${leaf(archive)}" } else { told(r, what) }
+            .Done { order: order.clone(), text, notes: notes_of(r), list }
+        },
+        .Several { parcels, dest, unlimited } => {
+            let good: u64 = 0
+            for p in parcels {
+                arc.step(0)?
+                let base = if dest.is_empty() { above(p.archive) } else { dest.clone() }
+                // Another try goes on in the folder of the first one.
+                let to = if p.dest.is_empty() { free_path(joined(base, arc.folder_name(leaf(p.archive)))) } else { p.dest.clone() }
+                let q = p.clone()
+                q.too_large = false
+                let failed: Option<str> = try {
+                    let r = arc.extract(p.archive, arc.ExtractOptions { dest: to.clone(), existing: if p.dest.is_empty() { .Fail } else { .Replace }, limit: most(unlimited), open: open.clone() })?
+                    q.done = r.skipped == 0
+                    q.result = told(r, "Extracted")
+                    if !r.notes.is_empty() { q.result = "${q.result}: ${r.notes[0]}" }
+                    if q.done { good += 1 }
+                    .None
+                } catch { e => .Some(e.message.clone()) }
+                if failed is .Some(why) {
+                    q.result = sentence(why)
+                    q.too_large = why.ends_with("the size limit allows")
+                    // Fails when there is something in it, which then stays.
+                    if p.dest.is_empty() { let _ = try std.sys.Fs.remove(to) }
+                }
+                q.dest = if (try std.sys.Fs.exists(to)) is .Ok(true) { to } else { "" }
+                tell(answers, .Parcel { archive: q.archive.clone(), dest: q.dest.clone(), done: q.done, too_large: q.too_large, result: q.result.clone() })
+                if failed is .Some("cancelled") { fail arc.Failed { message: "cancelled" } }
+            }
+            .Done { order: order.clone(), text: "Extracted ${count(good, "archive", "archives")}", notes: [], list: .None }
+        },
+        .Create { inputs, output, plan, replace } => {
+            // The originals may go only once the archive has been read back.
+            let verify = plan.verify || plan.recycle
+            let r = if plan.format is .Rar { pack_rar(rar, inputs, output, plan, order.password)? } else {
+                let dictionary: Option<u64> = if plan.dictionary == 0 || plan.dictionary > largest(plan.format) { .None } else { .Some(plan.dictionary * 1_048_576) }
+                let pack = arc.PackOptions { level: plan.level, password: open.password.clone(), threads: if has_threads(plan.format) { plan.threads } else { 0 }, dictionary, solid: plan.solid }
+                let part: Option<u64> = if plan.part == 0 || !can_split(plan.format) { .None } else { .Some(plan.part * 1_048_576) }
+                arc.create(output, inputs, arc.CreateOptions { overwrite: replace, format: .Some(plan.format), pack, part_size: part, verify })?
+            }
+            let notes = notes_of(r)
+            if plan.recycle {
+                if r.skipped > 0 { notes.push("The originals were kept, because not all of them are in the archive.") } else if !Desk.recycle(inputs) { notes.push("Not all originals could be moved to the Recycle Bin.") }
+            }
+            let o = order.clone()
+            // A split archive is opened by its first part.
+            let first = arc.part_name(output, 1)
+            if (try std.sys.Fs.exists(output)) is .Ok(false) { o.job = .Create { inputs: inputs.clone(), output: first, plan: plan.clone(), replace } }
+            .Done { order: o, text: "${told(r, "Packed")} into ${leaf(output)}", notes, list: .None }
+        },
+        .Test { archives } => {
+            let notes: Vec<str> = []
+            let files: u64 = 0
+            let bytes: u64 = 0
+            for a in archives {
+                let bad: Option<str> = try {
+                    let r = arc.test_archive(a, open)?
+                    files += r.files
+                    bytes += r.bytes
+                    for n in notes_of(r) { notes.push(if archives.len() > 1 { "${leaf(a)}: $n" } else { n.clone() }) }
+                    .None
+                } catch { e => .Some(e.message.clone()) }
+                if bad is .Some(why) {
+                    if archives.len() == 1 || why == "cancelled" { fail arc.Failed { message: why.clone() } }
+                    notes.push("${leaf(a)}: $why")
+                }
+            }
+            let text = if notes.is_empty() { "No errors: ${count(files, "file", "files")} (${arc.human(bytes)})" } else { "The test found problems" }
+            .Done { order: order.clone(), text, notes, list: .None }
+        },
+        .Unpack { archive, entries, unlimited, .. } => {
+            let to = free_path(joined(temp, "item"))
+            let r = arc.extract(archive, arc.ExtractOptions { dest: to.clone(), existing: .Replace, only: entries.clone(), limit: most(unlimited), open })?
+            let files: Vec<str> = []
+            for e in entries {
+                let name = arc.safe_name(e) catch { _ => continue }
+                let path = joined(to, name.replace("/", "\\"))
+                if (try std.sys.Fs.exists(path)) is .Ok(true) { files.push(path) }
+            }
+            if files.is_empty() { fail arc.Failed { message: if r.notes.is_empty() { "nothing was unpacked" } else { r.notes[0].clone() } } }
+            .Unpacked { order: order.clone(), files }
+        },
+        .Sums { paths } => {
+            let report = arc.Report {}
+            let items = arc.gather(paths, .None, mut report)?
+            let rows: Vec<SumRow> = []
+            for i in items {
+                if i.folder { continue }
+                let row = SumRow { path: i.path.clone(), size: i.size, crc: "", sha: "", problem: "" }
+                let bad: Option<str> = try { let (crc, sha) = sums(i.path)?; row.crc = crc; row.sha = sha; .None } catch { e => .Some(e.message.clone()) }
+                if bad is .Some(why) { if why == "cancelled" { fail arc.Failed { message: "cancelled" } }; row.problem = why.clone() }
+                rows.push(row)
+            }
+            .Summed { rows }
+        },
+    }
+}
+
+/// CRC-32 and SHA-256 of a file.
+priv fn sums(path: str) -> (str, str) needs { arc.Watch, std.sys.Fs } fails { arc.Failed } {
+    let d = arc.Disk.open_all([path.clone()])?
+    defer arc.Disk.close(move d)
+    let crc: u32 = 0
+    let sha = std.crypto.Sha256.new()
+    let b = std.bytes.Bytes.with_capacity(1_048_576)
+    let at: u64 = 0
+    loop {
+        b.clear()
+        let n = d.read(at, 1_048_576, mut b)?
+        if n == 0 { break }
+        crc = std.hash.crc32_from(crc, b.view_of())
+        sha.update(b.view_of())
+        at += n
+        arc.step(n)?
+    }
+    (arc.hex32(crc), hex(sha.finish()))
+}
+
+pub fn hex(b: [u8; 32]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out = ""
+    for v in b {
+        let hi = (v >> 4).to_u64()
+        let lo = (v & 15).to_u64()
+        out.push(digits[hi..hi + 1].clone())
+        out.push(digits[lo..lo + 1].clone())
+    }
+    out
+}
+
+/// Runs another program without a window until it is done or the job is stopped, which ends the program too.
+pub fn run_watched(c: std.sys.Command) -> std.sys.Output needs { arc.Watch, std.sys.Process } fails { arc.Failed } {
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false }) catch { e => fail arc.Failed { message: "${leaf(c.program)} cannot be started: $e" } }
+    loop {
+        if !arc.Watch.moved(0) { std.sys.IoChild.abort(move child); fail arc.Failed { message: "cancelled" } }
+        let over = try child.wait_within(200_000_000)
+        if !(over is .Ok(.None)) { break }
+    }
+    std.sys.IoChild.close(move child) catch { e => fail arc.Failed { message: "${leaf(c.program)} did not finish: $e" } }
+}
+
+/// RAR archives are made by WinRAR's own program; its licence leaves no other way.
+priv fn pack_rar(rar: str, inputs: Vec<str>, output: str, plan: Plan, password: str) -> arc.Report needs { arc.Host, arc.Watch, Desk, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { arc.Failed } {
+    if rar.is_empty() { fail arc.Failed { message: "creating RAR needs the Rar.exe of WinRAR; choose it in Settings" } }
+    // `rar a` would add to an archive that exists, so it gets a new name first.
+    let temp = joined(above(output), ".blood-archive-${Desk.process()}.tmp.rar")
+    let c = std.sys.command(rar)
+    let level = match plan.level { .Store => "-m0", .Fast => "-m1", .Normal => "-m3", .Maximum => "-m5" }
+    for a in ["a", "-r", "-ep1", "-y", "-idq", level] { std.sys.arg(mut c, a) }
+    if !password.is_empty() { std.sys.arg(mut c, "-p$password") }
+    // Everything after it is a file name, even when it starts with a dash.
+    std.sys.arg(mut c, "--")
+    std.sys.arg(mut c, temp)
+    for i in inputs { std.sys.arg(mut c, i) }
+    let report: Result<arc.Report, arc.Failed> = try {
+        let done = run_watched(c)?
+        if !(done.status is .Code { code: 0 }) { fail arc.Failed { message: "Rar.exe did not finish: ${done.status} ${done.stderr.trim()}" } }
+        let r = arc.test_archive(temp, arc.OpenOptions { password: if password.is_empty() { .None } else { .Some(password.clone()) } })?
+        std.sys.Fs.rename(temp, output) catch { e => fail arc.io_failed(e) }
+        r
+    }
+    match report { .Ok(r) => r, .Err(e) => { let _ = try std.sys.Fs.remove(temp); fail e } }
+}

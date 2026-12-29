@@ -1,0 +1,324 @@
+/// Extraction: every file is written under a temporary name and gets its own only when complete.
+namespace arc
+
+/// What happens to files that are there already.
+@derive(Copy, Eq, Show)
+pub enum Existing { Fail, Skip, Replace, KeepBoth }
+
+pub struct ExtractOptions {
+    pub dest: str
+    pub existing: Existing = .Fail
+    /// Only these entries, folders with everything in them; empty for all.
+    pub only: Vec<str> = []
+    /// The most bytes to write; `.None` takes the default for the size of the archive.
+    pub limit: Option<u64> = .None
+    pub open: OpenOptions = OpenOptions {}
+}
+
+/// Real data rarely expands a thousandfold; archive bombs do.
+pub fn default_limit(archive_size: u64) -> u64 {
+    std.num.max(archive_size * 1000, 4_294_967_296)
+}
+
+priv struct Job {
+    dest: str
+    existing: Existing
+    only: Set<str>
+    found: Set<str>
+    /// Where the archive was downloaded from. The files get the same mark, so that Windows warns about them as well.
+    zone: Vec<u8>
+    left: u64
+    /// Paths already written, in lower case: two such names are one file on Windows.
+    written: Set<str>
+    /// Folders that exist and are not links.
+    folders: Set<str>
+    /// Hard links, which are copies of files that have to be complete first.
+    links: Vec<(Entry, str)>
+    report: Report
+}
+
+/// Extracts everything in `archive`, except what the report counts as skipped.
+pub fn extract(archive: str, opts: ExtractOptions) -> Report needs { Watch, Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let a = Archive.open_quick(archive, opts.open)?
+    defer Archive.close(move a)
+    std.sys.Fs.make_dir_all(opts.dest) catch { e => fail io_failed(e) }
+    let job = Job {
+        dest: opts.dest.clone(),
+        existing: opts.existing,
+        only: Set.new<str>(),
+        found: Set.new<str>(),
+        zone: read_zone(archive),
+        left: opts.limit ?? default_limit(a.disk.size()),
+        written: Set.new<str>(),
+        folders: Set.new<str>(),
+        links: [],
+        report: Report {},
+    }
+    for name in opts.only { let _ = job.only.insert(std.text.lower(plain_name(name))) }
+    if a.index.format.is_packed_tar() { extract_walk(mut job, a.disk, a.index)? } else { extract_all(mut job, a.disk, a.index)? }
+    for name in opts.only {
+        if !job.found.contains(std.text.lower(plain_name(name))) { fail Failed { message: "${printable(name)} is not in the archive" } }
+    }
+    for (e, path) in job.links { copy_link(mut job, e, path) catch { x => fail of_entry(e, x) } }
+    job.report
+}
+
+/// The entries that one thread extracts, each with its place on the disk.
+priv struct Share { entries: Vec<(u64, str)>, size: u64 }
+
+/// Entries with data of their own are shared among the threads; the others come one after another.
+priv fn extract_all(mut job: Job, d: Disk, x: Index) needs { Host, Watch, std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let shares: Vec<Share> = []
+    let chained: Vec<(u64, str)> = []
+    for i in 0..x.entries.len() {
+        let e = x.entries[i]
+        let .Some(path) = target(mut job, e)? else { continue }
+        if e.link {
+            job.links.push((e.clone(), path))
+            continue
+        }
+        job.report.files += 1
+        if e.size != NONE { job.report.bytes += e.size }
+        if e.stream != NONE || e.size == NONE {
+            chained.push((i, path))
+            continue
+        }
+        let k = shares.len()
+        if k == 0 || shares[k - 1].entries.len() >= 64 || shares[k - 1].size >= 4_194_304 {
+            shares.push(Share { entries: [], size: 0 })
+            k += 1
+        }
+        shares[k - 1].size += e.size
+        shares[k - 1].entries.push((i, path))
+    }
+    let paths = d.paths()
+    let zone = job.zone.clone()
+    for why in std.tasks.par_map_dynamic(shares, 1, { s => extract_share(paths, x, s, zone) }) {
+        if !why.is_empty() { fail Failed { message: why.clone() } }
+    }
+    // Cabinets do not always list their files in the order of the data.
+    let order: Vec<u64> = Vec.from_fn(chained.len(), { i => i })
+    if x.format is .Cab | .Msi { order = by_place(chained.map({ c => (x.entries[c.0].stream, x.entries[c.0].offset) })) }
+    let r = Reader.new()
+    for k in order {
+        let (i, path) = chained[k]
+        let e = x.entries[i]
+        r.open(x, d, i) catch { f => fail of_entry(e, f) }
+        let n = write_entry(mut r, d, path, e, job.left, job.zone)?
+        if e.size == NONE {
+            job.left -= n
+            job.report.bytes += n
+        }
+    }
+}
+
+/// The numbers of `places` in the order that is quickest to read.
+pub fn by_place(places: Vec<(u64, u64)>) -> Vec<u64> {
+    let keys: Vec<(u64, u64, u64)> = Vec.from_fn(places.len(), { i => (places[i].0, places[i].1, i) })
+    std.slice.sort(mut keys.view_of_mut())
+    keys.map({ k => k.2 })
+}
+
+/// Returns what went wrong, or nothing. Every thread reads the archive through its own small buffers.
+priv fn extract_share(paths: Vec<str>, x: Index, s: Share, zone: Vec<u8>) -> str needs { Host, Watch, std.sys.Fs } {
+    try { write_share(paths, x, s, zone)?; "" } catch { Failed { message } => message }
+}
+
+priv fn write_share(paths: Vec<str>, x: Index, s: Share, zone: Vec<u8>) needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    let d = Disk.open_all(paths)?
+    defer Disk.close(move d)
+    let r = Reader.new()
+    for (i, path) in s.entries {
+        let e = x.entries[i]
+        r.open(x, d, i) catch { f => fail of_entry(e, f) }
+        let _ = write_entry(mut r, d, path, e, 0, zone)?
+    }
+}
+
+/// A compressed TAR is unpacked only once: every file is written as soon as its header is read.
+priv fn extract_walk(mut job: Job, d: Disk, x: Index) needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    let w = TarWalk.open(d, x.format)?
+    while w.next(d)? is .Some(e) {
+        let .Some(path) = target(mut job, e)? else { continue }
+        if e.link {
+            job.links.push((e, path))
+            continue
+        }
+        let _ = write_entry(mut w.r, d, path, e, 0, job.zone)?
+        job.report.files += 1
+        job.report.bytes += e.size
+    }
+}
+
+/// A hard link repeats a file that was extracted before it.
+priv fn copy_link(mut job: Job, e: Entry, path: str) needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    let from = safe_name(e.target) catch { _ => { job.report.skip(e.name, "the file that it repeats was not extracted"); return } }
+    let source = job.dest.clone()
+    for part in from.split("/") { source = std.path.join_in(std.path.host_flavor(), source, part) }
+    if source == path || !job.written.contains(std.text.lower(source)) || !(kind_at(source)? is .Some(.File)) {
+        job.report.skip(e.name, "the file that it repeats was not extracted")
+        return
+    }
+    let d = Disk.open_all([source])?
+    defer Disk.close(move d)
+    let r = Reader.new()
+    let size = d.size()
+    if size > job.left { fail limit_reached() }
+    job.left -= size
+    r.src.open(.Stored, Feed.plain(0, size), size, NO_PROPS)?
+    r.left = size
+    let whole = Entry { name: e.name.clone(), size, modified: e.modified }
+    let _ = write_entry(mut r, d, path, whole, 0, job.zone)?
+    job.report.files += 1
+    job.report.bytes += size
+}
+
+pub fn limit_reached() -> Failed { Failed { message: "more data than the size limit allows" } }
+
+/// Whether the entry, or a folder that it is in, was asked for.
+priv fn Job.wanted(mut job: Job, name: str) -> bool {
+    if job.only.is_empty() { return true }
+    let path = std.text.lower(plain_name(name))
+    let all = path.len()
+    for i in 0..all + 1 {
+        if i < all && path.byte(i) != '/' { continue }
+        let part = path[0..i].clone()
+        if job.only.contains(part) {
+            let _ = job.found.insert(part)
+            return true
+        }
+    }
+    false
+}
+
+/// The mark of a downloaded file is a hidden stream beside its content.
+pub fn read_zone(path: str) -> Vec<u8> needs { Host } { Host.stream(path, "Zone.Identifier") }
+
+pub fn write_zone(path: str, zone: Vec<u8>) needs { Host } { if !zone.is_empty() { Host.set_stream(path, "Zone.Identifier", zone) } }
+
+/// Where the entry goes; `.None` for a folder, which is made, and for what is reported as skipped.
+priv fn target(mut job: Job, e: Entry) -> Option<str> needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    if !job.wanted(e.name) { return .None }
+    let why: view str = if e.link && !e.hard { "links are not extracted" } else { e.problem }
+    if !why.is_empty() {
+        job.report.skip(e.name, why)
+        return .None
+    }
+    let path = place(mut job, e.name, e.folder)?
+    if e.folder { return .None }
+    if path is .Some(_) && e.size != NONE {
+        if e.size > job.left { fail Failed { message: "${printable(e.name)}: more data than the size limit allows" } }
+        job.left -= e.size
+    }
+    path
+}
+
+/// Writes the entry that `r` has open to `path`, and returns its size. When only the end of the data tells the
+/// size, `most` is the largest one.
+priv fn write_entry(mut r: Reader, d: Disk, path: str, e: Entry, most: u64, zone: Vec<u8>) -> u64 needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    let file = NewFile.create(path)?
+    let size: u64 = 0
+    let failed: Option<Failed> = try { size = copy_entry(mut r, d, file, e, most)?; .None } catch { x => .Some(x) }
+    if failed is .Some(x) {
+        NewFile.abort(move file)
+        fail of_entry(e, x)
+    }
+    if !zone.is_empty() { write_zone(file.temps()[0], zone) }
+    if e.modified is .Some(t) { file.set_time(t) }
+    NewFile.commit(move file)?
+    size
+}
+
+priv fn copy_entry(mut r: Reader, d: Disk, file: NewFile, e: Entry, most: u64) -> u64 needs { Watch, std.sys.Fs } fails { Failed } {
+    let done: u64 = 0
+    let crc: u32 = 0
+    while r.left > 0 {
+        r.next(d)?
+        let data = r.piece()
+        let n = data.len()
+        if e.size == NONE && n > most - done { fail limit_reached() }
+        crc = std.hash.crc32_from(crc, data)
+        step(n)?
+        file.write(done, data)?
+        r.used(n)
+        done += n
+    }
+    if e.crc is .Some(want) && want != crc { fail bad_sum() }
+    r.finish(d)?
+    done
+}
+
+/// Where entry `raw` goes, with its folders made; `.None` when it was reported as skipped.
+priv fn place(mut job: Job, raw: str, folder: bool) -> Option<str> needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    let name = safe_name(raw) catch {
+        // `./` stands for the target folder itself.
+        BadName.Empty if folder => return .None,
+        e => { job.report.skip(raw, e.reason()); return .None },
+    }
+    let parts = name.split("/")
+    let path = job.dest.clone()
+    let depth = if folder { parts.len() } else { parts.len() - 1 }
+    for i in 0..depth {
+        path = std.path.join_in(std.path.host_flavor(), path, parts[i])
+        if !enter(mut job, path)? {
+            job.report.skip(raw, "a file or a link is in the place of its folder")
+            return .None
+        }
+    }
+    if folder { return .Some(path) }
+    path = std.path.join_in(std.path.host_flavor(), path, parts[depth])
+    if job.written.contains(std.text.lower(path)) {
+        job.report.skip(raw, "another entry has the same name")
+        return .None
+    }
+    match kind_at(path)? {
+        .None => (),
+        .Some(.File) => match job.existing {
+            .Replace => (),
+            .Fail => fail Failed { message: "${printable(path)} exists already" },
+            .Skip => { job.report.left += 1; return .None },
+            .KeepBoth => { path = job.free_name(path)? },
+        },
+        .Some(_) => { job.report.skip(raw, "a folder or a link is in its place"); return .None },
+    }
+    let _ = job.written.insert(std.text.lower(path))
+    .Some(path)
+}
+
+/// `name (2).txt` and so on, the first one that nothing has.
+priv fn Job.free_name(job: Job, path: str) -> str needs { Watch, std.sys.Fs } fails { Failed } {
+    let dot = path.len()
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' && path.byte(i - 1) != '\\' {
+        i -= 1
+        if path.byte(i) == '.' && dot == path.len() { dot = i }
+    }
+    if dot == i { dot = path.len() }
+    for n in 2u64..100_000 {
+        let name = "${path[0..dot]} ($n)${path[dot..path.len()]}"
+        if !job.written.contains(std.text.lower(name)) && kind_at(name)? is .None { return name }
+    }
+    fail Failed { message: "${printable(path)} exists already" }
+}
+
+/// Makes the folder `path` unless it exists. A link, also a junction, is never entered: it could lead elsewhere.
+priv fn enter(mut job: Job, path: str) -> bool needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    if job.folders.contains(path) { return true }
+    match kind_at(path)? {
+        .Some(.Dir) => (),
+        .Some(_) => return false,
+        // A file that is still to be written there.
+        .None if job.written.contains(std.text.lower(path)) => return false,
+        .None => std.sys.Fs.create_dir(path) catch { e => fail io_failed(e) },
+    }
+    let _ = job.folders.insert(path.clone())
+    true
+}
+
+/// What is at `path` itself, without following a link.
+pub fn kind_at(path: str) -> Option<std.sys.FileKind> needs { Watch, std.sys.Fs } fails { Failed } {
+    try { .Some(std.sys.Fs.lstat(path)?.kind) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail io_failed(e),
+    }
+}

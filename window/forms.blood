@@ -1,0 +1,389 @@
+/// The dialogs, and the small window for the commands of Explorer.
+namespace arcwin
+
+/// A button that opens a list of choices.
+priv fn chooser(mut v: ui.View<Msg>, key: str, name: str, value: str, menu: Menu, k: Look) {
+    let st = v.style(ui.Style { bg: .Some(k.raised), hover_bg: .Some(k.line), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(key, ui.Box { w: .Fixed { pt: 190.0 }, h: .Fixed { pt: 32.0 }, gap: 6.0, align: .Center, style: st }) { mut v =>
+        line(mut v, "t", value, .Fill, 19.0, 13.0, ui.FACE_REGULAR, k.text)
+        symbol(mut v, "c", "chevron.down", 12.0, 9.0, k.muted)
+    }
+    opens(mut v, menu)
+    v.describe_label("$name: $value")
+}
+
+/// A text that only the eye button shows.
+priv fn secret(s: State, mut v: ui.View<Msg>, name: str, k: Look) {
+    v.row("secret", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        let id = v.scope_id().child("box")
+        let st = v.style(ui.Style { bg: .Some(k.panel), border: .Some(k.line), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), clip_children: true, focus_for: id })
+        v.row("box", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 1.0, align: .Center, style: st }) { mut v =>
+            if s.secret.is_empty() { label(mut v, "hint", name, 13.0, ui.FACE_REGULAR, k.faint) } else {
+                let shown = if s.plain { s.secret.clone() } else {
+                    let dots = ""
+                    for i in 0..s.secret.len() { if s.secret.byte(i) & 0xc0 != 0x80 { dots.push("•") } }
+                    dots
+                }
+                label(mut v, "value", shown, 14.0, ui.FACE_REGULAR, k.text)
+            }
+            // shortcut: the view cannot tell whether the box has the keyboard, so an empty optional box shows no caret; when Blood offers that.
+            if !s.secret.is_empty() || s.dialog is .Password { .. } { v.rect("caret", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: v.style(ui.Style { bg: .Some(k.accent) }) }) }
+        }
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Key).with(.Text)) { move e =>
+            match e.kind {
+                .Text { text } => .Send(.Secret { add: text.clone(), back: false }),
+                .Key { key: .Backspace, .. } => .Send(.Secret { add: "", back: true }),
+                .Key { key: .Char { ch }, .. } => if e.mods.cmd && ch == 'v' { .Send(.Paste) } else { .Pass },
+                .Down { .. } => .Take,
+                _ => .Pass,
+            }
+        }
+        v.describe_label(name)
+        small(mut v, "eye", if s.plain { "eye.slash" } else { "eye" }, if s.plain { "Hide the password" } else { "Show the password" }, true, false, k, .Set { what: .Plain })
+    }
+}
+
+/// The frame of every dialog. The buttons follow the body: the last one is the answer that is expected.
+priv fn frame(s: State, mut v: ui.View<Msg>, k: Look, title: str, w: f32, buttons: Vec<(str, Msg, bool, bool)>, body: |mut ui.View<Msg>| -> ()) {
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if s.dark { 0.55 } else { 0.32 })) })
+    v.stack("dialog", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v =>
+        v.rect("away", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.decorative()
+        let st = v.style(ui.Style { bg: .Some(k.bg), border: .Some(k.line), border_w: 1.0, radius: 12.0, shadow_blur: 40.0, shadow_dy: 14.0, shadow_alpha: 0.4, overlay: true, blocks_input: true, clip_children: true })
+        v.col("down", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("top", .Fixed { pt: 1.0 }, .Fill)
+            v.row("across", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed { pt: 1.0 })
+                v.col("panel", ui.Box { w: .Fixed { pt: std.num.min(w, s.width - 32.0) }, h: .Hug, style: st }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .Close)
+                    v.key(.Enter, ui.Mods {}, .Accept)
+                    let head = v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 14.0, right: 12.0, bottom: 4.0 } })
+                    v.row("head", ui.Box { align: .Center, style: head }) { mut v =>
+                        line(mut v, "title", title, .Fill, 24.0, 16.0, ui.FACE_SEMIBOLD, k.text)
+                        small(mut v, "x", "xmark", "Close", true, false, k, .Close)
+                    }
+                    let inner = v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 8.0, right: 20.0, bottom: 18.0 } })
+                    // A long form scrolls, so that its buttons stay in the window.
+                    v.scroll("body", ui.Box { gap: 12.0, max_h: s.height - 56.0 - 24.0 - if buttons.is_empty() { 0.0 } else { 61.0 }, style: inner }) { mut v => body(mut v) }
+                    if !buttons.is_empty() {
+                        rule(mut v, "line", k)
+                        let foot = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(20.0, 0.0) })
+                        v.row("foot", ui.Box { h: .Fixed { pt: 60.0 }, gap: 8.0, align: .Center, style: foot }) { mut v =>
+                            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+                            for i in 0..buttons.len() {
+                                let (text, msg, on, danger) = buttons[i]
+                                let kind: ui.kit.ButtonKind = if danger { .Danger } else if i + 1 == buttons.len() { .Primary } else { .Secondary }
+                                ui.kit.button(mut v, "b$i", text, ui.kit.ButtonStyle { kind, size: .Md, radius: 7.0, disabled: !on }, k.theme, msg.clone())
+                            }
+                        }
+                    }
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 1.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 1.0 }, .Fill)
+        }
+    }
+}
+
+priv fn cancel() -> (str, Msg, bool, bool) { ("Cancel", .Close, true, false) }
+
+pub fn dialogs(s: State, mut v: ui.View<Msg>, k: Look) {
+    match s.dialog {
+        .None => {},
+        .Create => create_form(s, mut v, k),
+        .Several { .. } => several_form(s, mut v, k),
+        .Settings => settings_form(s, mut v, k),
+        .Password { order, wrong } => frame(s, mut v, k, "Password Needed", 440.0, [cancel(), ("Continue", .Accept, !s.secret.is_empty(), false)]) { mut v =>
+            words(mut v, "about", "${leaf(archive_of(order.job))} is protected with a password.", 13.0, k.muted)
+            secret(s, mut v, "Password", k)
+            if wrong { note(mut v, "wrong", "exclamationmark.triangle", "Wrong password, or the archive is damaged.", k.bad) }
+        },
+        .Exists { order, name } => {
+            let adding = order.job is .Edit { .. }
+            let buttons: Vec<(str, Msg, bool, bool)> = if adding { [cancel(), ("Only Changed", .Other { at: 1 }, true, false), ("Replace All", .Accept, true, false)] } else { [cancel(), ("Skip Existing", .Other { at: 2 }, true, false), ("Keep Both", .Other { at: 1 }, true, false), ("Replace", .Accept, true, false)] }
+            frame(s, mut v, k, "Files Exist Already", 540.0, buttons) { mut v =>
+                words(mut v, "name", name, 13.0, k.text)
+                words(mut v, "about", if adding { "The archive has this name already, and there may be more. What should happen with them?" } else { "This is there already, and there may be more. Nothing has been changed so far." }, 13.0, k.muted)
+            }
+        },
+        .TooLarge { .. } => frame(s, mut v, k, "Much Larger than Expected", 480.0, [("Extract Anyway", .Accept, true, false), ("Stop Here", .Close, true, false)]) { mut v =>
+            words(mut v, "about", "The archive unpacks into far more data than its size suggests. It may be an archive bomb that fills the disk. Go on only if you know where it comes from.", 13.0, k.muted)
+        },
+        .Rename { path, disk } => {
+            let bad = if disk { name_problem(s.text.value.trim()) } else { "" }
+            frame(s, mut v, k, "Rename", 460.0, [cancel(), ("Rename", .Accept, bad.is_empty() && !s.text.value.trim().is_empty(), false)]) { mut v =>
+                words(mut v, "about", if disk { "New name of ${leaf(path)}" } else { "New path in the archive. Another folder moves it there." }, 13.0, k.muted)
+                entry_field(mut v, "text", "New name", s.text, TEXT_FIELD, k)
+                if !bad.is_empty() { note(mut v, "bad", "exclamationmark.triangle", bad, k.warn) }
+            }
+        },
+        .NewFolder => {
+            let bad = name_problem(s.text.value.trim())
+            frame(s, mut v, k, "New Folder", 420.0, [cancel(), ("Create", .Accept, bad.is_empty(), false)]) { mut v =>
+                entry_field(mut v, "text", "Name", s.text, TEXT_FIELD, k)
+                if !bad.is_empty() { note(mut v, "bad", "exclamationmark.triangle", bad, k.warn) }
+            }
+        },
+        .Delete { paths, disk } => frame(s, mut v, k, if disk { "Move to the Recycle Bin?" } else { "Delete from the Archive?" }, 460.0, [cancel(), (if disk { "Move to Recycle Bin" } else { "Delete" }, .Accept, true, true)]) { mut v =>
+            for i in 0..std.num.min(paths.len(), 6) { line(mut v, "p$i", if disk { leaf(paths[i]) } else { paths[i].clone() }, .Fill, 19.0, 13.0, ui.FACE_REGULAR, k.text) }
+            if paths.len() > 6 { label(mut v, "more", "and ${paths.len() - 6} more", 13.0, ui.FACE_REGULAR, k.muted) }
+            if !disk { words(mut v, "about", "Folders go with everything in them. This cannot be undone.", 13.0, k.muted) }
+        },
+        .Add { inputs, mode } => add_form(s, mut v, k, inputs, mode),
+        .Risky { path, .. } => frame(s, mut v, k, "Open This File?", 480.0, [cancel(), ("Open", .Accept, true, false)]) { mut v =>
+            words(mut v, "name", leaf(path), 13.0, k.text)
+            note(mut v, "about", "exclamationmark.triangle", "This file can run a program and change your computer. Open it only if you trust the archive.", k.warn)
+        },
+        .Names => frame(s, mut v, k, "Character Set of Names", 460.0, []) { mut v =>
+            words(mut v, "about", "Old ZIP archives do not say how their names are written. When names look wrong, try another character set.", 13.0, k.muted)
+            chooser(mut v, "names", "Character set", "Choose…", .Names, k)
+        },
+        .Sums { rows } => sums_form(s, mut v, k, rows),
+        .Notes { title, lines } => frame(s, mut v, k, title, 560.0, [("OK", .Close, true, false)]) { mut v =>
+            v.scroll("lines", ui.Box { max_h: 340.0, gap: 6.0 }) { mut v => for i in 0..std.num.min(lines.len(), 300) { v.row_ix(i, ui.Box {}) { mut v => words(mut v, "l", sentence(lines[i]), 13.0, k.text) } } }
+        },
+        .SaveBack { at } => {
+            let o = s.opened[std.num.min(at, s.opened.len() - 1)]
+            frame(s, mut v, k, "Save into the Archive?", 520.0, [("Not This Time", .Other { at: 1 }, true, false), ("Always", .Other { at: 2 }, true, false), ("Save", .Accept, true, false)]) { mut v =>
+                words(mut v, "about", "${leaf(o.entry)} was changed in another program. Save the new version into ${leaf(o.archive)}?", 13.0, k.muted)
+            }
+        },
+        .Leaving => frame(s, mut v, k, "Close the Window?", 460.0, [(if s.busy { "Stop and Close" } else { "Close without Saving" }, .Accept, true, true), ("Stay", .Close, true, false)]) { mut v =>
+            words(mut v, "about", if s.busy { "${s.task} is not finished. What is half done will be removed." } else { "A file that you opened from the archive has changes that are not in the archive yet." }, 13.0, k.muted)
+        },
+        .About => frame(s, mut v, k, "Blood.Archive", 440.0, [("Project Page", .Do { act: .Project }, true, false), ("OK", .Close, true, false)]) { mut v =>
+            words(mut v, "v", "Version $VERSION", 13.0, k.text)
+            words(mut v, "a", "Opens, creates, tests and changes archives. Made by dyeabel and written in Blood, after RS.Archive, which grew out of RustyRAR by Sujalx77.", 13.0, k.muted)
+        },
+    }
+}
+
+priv fn paths_list(s: State, mut v: ui.View<Msg>, k: Look) {
+    let st = v.style(ui.Style { bg: .Some(k.panel), border: .Some(k.line), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(6.0) })
+    v.col("inputs", ui.Box { style: st }) { mut v =>
+        if s.inputs.is_empty() {
+            v.row("none", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center }) { mut v => label(mut v, "t", "Drop files and folders here, or choose them below", 13.0, ui.FACE_REGULAR, k.faint) }
+        }
+        v.scroll("list", ui.Box { max_h: 128.0 }) { mut v =>
+            for i in 0..std.num.min(s.inputs.len(), 200) {
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center }) { mut v =>
+                    v.icon("f", s.inputs[i], ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec { kind: .File, pt_size: 18.0, tint: .Native })
+                    line(mut v, "n", leaf(s.inputs[i]), .Fill, 19.0, 13.0, ui.FACE_REGULAR, k.text)
+                    line(mut v, "w", above(s.inputs[i]), .Fixed { pt: 210.0 }, 17.0, 11.5, ui.FACE_REGULAR, k.faint)
+                    small(mut v, "x", "xmark", "Leave out", true, false, k, .Remove { at: i })
+                }
+            }
+        }
+    }
+}
+
+priv fn ghost(mut v: ui.View<Msg>, key: str, text: str, k: Look, move msg: Msg) { ui.kit.button(mut v, key, text, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 7.0 }, k.theme, move msg) }
+
+priv fn create_form(s: State, mut v: ui.View<Msg>, k: Look) {
+    let f = s.plan.format
+    frame(s, mut v, k, "Create Archive", 620.0, [cancel(), ("Create…", .Accept, !s.inputs.is_empty() && !s.busy, false)]) { mut v =>
+        paths_list(s, mut v, k)
+        v.row("inputs row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ghost(mut v, "files", "Files…", k, .Set { what: .AddInputs })
+            ghost(mut v, "folder", "Folder…", k, .Set { what: .AddFolderInput })
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            if s.inputs.len() > 1 { ghost(mut v, "clear", "Clear", k, .Set { what: .ClearInputs }) }
+        }
+        v.row("presets", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            label(mut v, "t", "Settings for", 12.5, ui.FACE_REGULAR, k.muted)
+            ghost(mut v, "std", "Everyday", k, .Set { what: .Standard })
+            ghost(mut v, "backup", "Backup", k, .Set { what: .Backup })
+            ghost(mut v, "mail", "E-mail", k, .Set { what: .Mail })
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            ghost(mut v, "keep", "Save as Preset", k, .Set { what: .Remember })
+        }
+        for i in 0..s.presets.len() {
+            v.row("own$i", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                line(mut v, "t", plan_name(s.presets[i]), .Fill, 18.0, 12.5, ui.FACE_REGULAR, k.muted)
+                ghost(mut v, "use", "Use", k, .Preset { at: i, remove: false })
+                small(mut v, "x", "xmark", "Forget this preset", true, false, k, .Preset { at: i, remove: true })
+            }
+        }
+        rule(mut v, "r1", k)
+        setting(mut v, "format", "Format", "", k) { mut v => chooser(mut v, "c", "Format", f.label(), .Format, k) }
+        if !(f is .Tar) {
+            setting(mut v, "level", "Compression", "", k) { mut v =>
+                let at: u64 = match s.plan.level { .Store => 0, .Fast => 1, .Normal => 2, .Maximum => 3 }
+                ui.kit.segments(mut v, "l", ["None", "Fast", "Normal", "Best"], at, 300.0, k.theme) { i => .Level { at: i } }
+            }
+        }
+        if f is .Zip | .SevenZip | .Rar {
+            v.col("body secret", ui.Box { gap: 5.0 }) { mut v =>
+                secret(s, mut v, "Password (optional)", k)
+                if f is .SevenZip && !s.secret.is_empty() { label(mut v, "h", "It hides the names of the files as well.", 11.5, ui.FACE_REGULAR, k.muted) }
+            }
+        }
+        if can_split(f) { setting(mut v, "part", "Split into parts", "", k) { mut v => chooser(mut v, "c", "Split into parts", part_name(s.plan.part), .Part, k) } }
+        if largest(f) > 0 || has_threads(f) {
+            ghost(mut v, "more", if s.more { "Fewer Options" } else { "More Options" }, k, .Set { what: .More })
+            if s.more {
+                if largest(f) > 0 { setting(mut v, "dict", "Dictionary", "A larger one packs better and needs more memory", k) { mut v => chooser(mut v, "c", "Dictionary", dictionary_name(std.num.min(s.plan.dictionary, largest(f))), .Dictionary, k) } }
+                if has_threads(f) { setting(mut v, "threads", "Threads", "", k) { mut v => chooser(mut v, "c", "Threads", thread_name(s.plan.threads), .Threads, k) } }
+                if f is .SevenZip { setting(mut v, "solid", "Pack files together", "Smaller, but one file takes longer to get out", k) { mut v => toggle(mut v, "Pack files together", s.plan.solid, .Solid, k) } }
+            }
+        }
+        rule(mut v, "r2", k)
+        setting(mut v, "verify", "Check the archive when it is done", "", k) { mut v => toggle(mut v, "Check the archive", s.plan.verify || s.plan.recycle, .Verify, k) }
+        setting(mut v, "recycle", "Then move the originals to the Recycle Bin", "", k) { mut v => toggle(mut v, "Move the originals to the Recycle Bin", s.plan.recycle, .Recycle, k) }
+    }
+}
+
+priv fn part_name(mb: u64) -> str {
+    for (name, n) in PARTS { if n == mb { return name.clone() } }
+    "$mb MB"
+}
+
+priv fn toggle(mut v: ui.View<Msg>, name: str, on: bool, what: Switch, k: Look) {
+    v.row("switch", ui.Box { w: .Fixed { pt: 44.0 }, h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(if on { k.accent } else { k.faint.with_alpha(0.5) }), radius: 11.0, pad: ui.Insets.all(3.0) })
+        v.row("track", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 22.0 }, justify: if on { .End } else { .Start }, style: st }) { mut v =>
+            v.rect("knob", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), radius: 8.0 }) })
+        }
+    }
+    v.on_click(.Set { what })
+    v.describe_switch(on)
+    v.describe_label(name)
+}
+
+priv fn add_form(s: State, mut v: ui.View<Msg>, k: Look, inputs: Vec<str>, mode: arc.AddMode) {
+    let at: u64 = match mode { .Fail => 0, .Replace => 1, .Update => 2, .Freshen => 3, .Sync => 4 }
+    let about = ["Ask when the archive has a file with the same name", "Replace files that the archive has already", "Add new files, and replace those that have changed", "Replace files that have changed, and add nothing new", "Make the folder in the archive the same as on the disk"][at]
+    frame(s, mut v, k, "Add to ${leaf(s.shelves[s.shelves.len() - 1].list.archive)}", 560.0, [("New Archive Instead…", .Other { at: 1 }, true, false), cancel(), ("Add", .Accept, true, false)]) { mut v =>
+        words(mut v, "what", if inputs.len() == 1 { inputs[0].clone() } else { "${leaf(inputs[0])} and ${inputs.len() - 1} more" }, 13.0, k.text)
+        label(mut v, "where", "Folder in the archive", 12.5, ui.FACE_REGULAR, k.muted)
+        entry_field(mut v, "text", "Top level", s.text, TEXT_FIELD, k)
+        label(mut v, "how", "Files with the same name", 12.5, ui.FACE_REGULAR, k.muted)
+        ui.kit.segments(mut v, "mode", ["Ask", "Replace", "Update", "Only existing", "Exact copy"], at, 518.0, k.theme) { i => .Mode { at: i } }
+        words(mut v, "about", about, 12.5, k.muted)
+        if mode is .Sync { note(mut v, "warn", "exclamationmark.triangle", "Files that are no longer in the folder on the disk are deleted from the archive.", k.warn) }
+    }
+}
+
+priv fn several_form(s: State, mut v: ui.View<Msg>, k: Look) {
+    let left = s.parcels.filter({ p => !p.done }).len()
+    let large = s.parcels.any({ p => p.too_large })
+    let tried = s.parcels.any({ p => !p.result.is_empty() })
+    let buttons: Vec<(str, Msg, bool, bool)> = if s.busy { [("Cancel", .Do { act: .Stop }, !s.stopping, false)] } else { [("Close", .Close, true, false)] }
+    if large && !s.busy { buttons.push(("Extract Large Ones", .Other { at: 1 }, true, false)) }
+    if !s.busy { buttons.push((if tried && left > 0 { "Retry Failed" } else { "Extract" }, .Accept, left > 0, false)) }
+    frame(s, mut v, k, "Extract Several Archives", 640.0, buttons) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(k.panel), border: .Some(k.line), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(6.0) })
+        v.col("list box", ui.Box { style: st }) { mut v =>
+            if s.parcels.is_empty() { v.row("none", ui.Box { h: .Fixed { pt: 60.0 }, align: .Center, justify: .Center }) { mut v => label(mut v, "t", "Drop archives here, or choose them below", 13.0, ui.FACE_REGULAR, k.faint) } }
+            v.scroll("list", ui.Box { max_h: 260.0 }) { mut v =>
+                for i in 0..std.num.min(s.parcels.len(), 500) {
+                    let p = s.parcels[i]
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: 42.0 }, gap: 10.0, align: .Center }) { mut v =>
+                        let (icon, color) = if p.done { ("checkmark.circle", k.good) } else if p.result.is_empty() { ("tray", k.muted) } else { ("exclamationmark.triangle", k.bad) }
+                        symbol(mut v, "i", icon, 20.0, 16.0, color)
+                        v.col("t", ui.Box {}) { mut v =>
+                            line(mut v, "n", leaf(p.archive), .Fill, 19.0, 13.0, ui.FACE_REGULAR, k.text)
+                            line(mut v, "r", if p.result.is_empty() { above(p.archive) } else { p.result.clone() }, .Fill, 16.0, 11.5, ui.FACE_REGULAR, if p.done || p.result.is_empty() { k.muted } else { k.bad })
+                        }
+                        if !s.busy { small(mut v, "x", "xmark", "Leave out", true, false, k, .Remove { at: i }) }
+                    }
+                }
+            }
+        }
+        if s.busy {
+            ui.kit.progress_bar(mut v, "bar", s.part(), 0.0, k.theme)
+            label(mut v, "n", progress_text(s), 12.0, ui.FACE_REGULAR, k.muted)
+        } else {
+            v.row("add", ui.Box { gap: 8.0 }) { mut v =>
+                ghost(mut v, "files", "Archives…", k, .Set { what: .AddParcels })
+                if s.parcels.len() > 1 { ghost(mut v, "clear", "Clear", k, .Set { what: .ClearParcels }) }
+            }
+            setting(mut v, "where", "Each one into a new folder", if s.parcels_into.is_empty() { "Next to its archive" } else { s.parcels_into.clone() }, k) { mut v =>
+                if s.parcels_into.is_empty() { ghost(mut v, "place", "One Place…", k, .Set { what: .Elsewhere }) } else { ghost(mut v, "place", "Next to Each", k, .Set { what: .Beside }) }
+            }
+            secret(s, mut v, "Password, if they have one", k)
+        }
+    }
+}
+
+priv fn settings_form(s: State, mut v: ui.View<Msg>, k: Look) {
+    frame(s, mut v, k, "Settings", 600.0, [("Done", .Close, true, false)]) { mut v =>
+        setting(mut v, "theme", "Appearance", "", k) { mut v =>
+            ui.kit.segments(mut v, "l", ["Dark", "Light"], if s.dark { 0 } else { 1 }, 180.0, k.theme) { i => .Set { what: if i == 0 { .Dark } else { .Light } } }
+        }
+        rule(mut v, "r1", k)
+        setting(mut v, "menu", "Commands in the menu of Explorer", "Right-click files, folders or archives", k) { mut v => toggle(mut v, "Commands in the menu of Explorer", s.in_menu, .InMenu, k) }
+        setting(mut v, "types", "Offer this program for archives", "Windows then lists it under Open with", k) { mut v => toggle(mut v, "Offer this program for archives", s.in_types, .InTypes, k) }
+        if s.in_types { ghost(mut v, "default", "Default Apps of Windows…", k, .Set { what: .DefaultApps }) }
+        rule(mut v, "r2", k)
+        label(mut v, "e", "Text editor", 13.0, ui.FACE_REGULAR, k.text)
+        entry_field(mut v, "editor", "Notepad", s.program, EDITOR, k)
+        v.row("programs", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ghost(mut v, "find", "Choose the Editor…", k, .Set { what: .FindEditor })
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            line(mut v, "t", if s.rar.is_empty() { "RAR archives need WinRAR" } else { s.rar.clone() }, .Fixed { pt: 250.0 }, 17.0, 11.5, ui.FACE_REGULAR, k.muted, .Right)
+            ghost(mut v, "rar", "Rar.exe…", k, .Set { what: .FindRar })
+        }
+        rule(mut v, "r3", k)
+        setting(mut v, "auto", "Look for updates and download them", "", k) { mut v => toggle(mut v, "Look for updates", s.updates, .Updates, k) }
+        v.row("update", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            let text = match s.news {
+                .None => "Version $VERSION", .Checking => "Looking for updates…", .Latest => "Version $VERSION is the latest", .Loading { version } => "Downloading version $version…",
+                .Ready { version } => "Version $version is ready", .Page { version } => "Version $version is out", .Failed { why } => why.clone(),
+            }
+            line(mut v, "t", text, .Fill, 18.0, 12.5, ui.FACE_REGULAR, if s.news is .Failed { .. } { k.bad } else { k.muted })
+            if s.news is .Ready { .. } { ghost(mut v, "go", "Restart to Update", k, .Set { what: .Restart }) } else if s.news is .Page { .. } { ghost(mut v, "go", "Open the Page", k, .Set { what: .Page }) } else { ghost(mut v, "go", "Check Now", k, .Set { what: .CheckUpdate }) }
+        }
+    }
+}
+
+priv fn sums_form(s: State, mut v: ui.View<Msg>, k: Look, rows: Vec<SumRow>) {
+    frame(s, mut v, k, "Checksums", 700.0, [("Copy", .Other { at: 3 }, !rows.is_empty(), false), ("Close", .Close, true, false)]) { mut v => sum_rows(mut v, rows, 380.0, k) }
+}
+
+priv fn sum_rows(mut v: ui.View<Msg>, rows: Vec<SumRow>, high: f32, k: Look) {
+    if rows.is_empty() { words(mut v, "none", "There are no files in the selection.", 13.0, k.muted); return }
+    v.scroll("sums", ui.Box { max_h: high, gap: 10.0 }) { mut v =>
+        for i in 0..std.num.min(rows.len(), 500) {
+            let r = rows[i]
+            v.col("r$i", ui.Box { gap: 2.0 }) { mut v =>
+                line(mut v, "n", "${leaf(r.path)}, ${arc.human(r.size)}", .Fill, 19.0, 13.0, ui.FACE_SEMIBOLD, k.text)
+                if r.problem.is_empty() {
+                    line(mut v, "c", "CRC-32   ${r.crc}", .Fill, 17.0, 12.0, ui.FACE_REGULAR, k.muted)
+                    line(mut v, "s", "SHA-256  ${r.sha}", .Fill, 17.0, 12.0, ui.FACE_REGULAR, k.muted)
+                } else { line(mut v, "p", sentence(r.problem), .Fill, 17.0, 12.0, ui.FACE_REGULAR, k.bad) }
+            }
+        }
+    }
+}
+
+/// The small window: one job after another, and how they went.
+pub fn quick_view(s: State, mut v: ui.View<Msg>, k: Look) {
+    let st = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+    v.col("quick", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st }) { mut v =>
+        let bad = s.results.filter({ r => !r.2 }).len()
+        label(mut v, "title", if s.busy { "${s.quick_title}…" } else if bad == 0 { "Done" } else { "Not everything went well" }, 17.0, ui.FACE_SEMIBOLD, k.text)
+        if s.busy {
+            line(mut v, "task", if s.stopping { "Stopping…" } else { s.task.clone() }, .Fill, 19.0, 13.0, ui.FACE_REGULAR, k.muted)
+            ui.kit.progress_bar(mut v, "bar", s.part(), 0.0, k.theme)
+            label(mut v, "n", if s.done > 0 { progress_text(s) } else { "" }, 12.0, ui.FACE_REGULAR, k.muted)
+        }
+        v.scroll("results", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            for i in 0..s.results.len() {
+                let (name, text, good) = s.results[i]
+                v.row_ix(i, ui.Box { gap: 10.0 }) { mut v =>
+                    symbol(mut v, "i", if good { "checkmark.circle" } else { "exclamationmark.triangle" }, 18.0, 15.0, if good { k.good } else { k.bad })
+                    v.col("t", ui.Box {}) { mut v =>
+                        if !name.is_empty() { line(mut v, "n", name, .Fill, 19.0, 13.0, ui.FACE_SEMIBOLD, k.text) }
+                        words(mut v, "r", text, 12.5, k.muted)
+                    }
+                }
+            }
+        }
+        v.row("foot", ui.Box { gap: 8.0 }) { mut v =>
+            v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+            if s.busy { ui.kit.button(mut v, "b", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 7.0, disabled: s.stopping }, k.theme, .Do { act: .Stop }) } else { ui.kit.button(mut v, "b", "Close", ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 7.0 }, k.theme, .Shut) }
+        }
+    }
+}

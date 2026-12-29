@@ -1,0 +1,386 @@
+/// Gzip (RFC 1952) and XZ: streams with a header and a checksum, of which one file may have several.
+namespace arc
+
+@derive(Copy, Eq)
+priv enum Step { Head, Data, Tail }
+
+@derive(Copy, Eq)
+priv enum Sum { None, Crc32, Crc64, Sha256 }
+
+pub struct Frame {
+    step: Step = .Head
+    /// Where the data that is not in the checksum yet starts in the window.
+    pub from: u64 = 0
+    crc: u32 = 0
+    crc64: u64 = 0
+    sha: std.crypto.Sha256
+    /// Bytes since the start of this part.
+    size: u64 = 0
+    sum: Sum = .None
+    /// XZ: whether a stream is open, and the sizes of its blocks, which its index repeats.
+    inside: bool = false
+    blocks: Vec<(u64, u64)>
+    /// XZ: the packed size of the block so far, the size of its header, and what the header says.
+    before: u64 = 0
+    head: u64 = 0
+    packed: Option<u64> = .None
+    unpacked: Option<u64> = .None
+    table: Vec<u64>
+    /// XZ: the filters of the block, the last one first, and whether some block had any.
+    stages: Vec<Stage>
+    pub filtered: bool = false
+    /// What came out of them, and how much of it was used.
+    pub plain: std.bytes.Bytes
+    pub used: u64 = 0
+}
+
+/// A filter with the data that it cannot finish yet.
+priv struct Stage { filter: Filter, at: u64 = 0, past: Vec<u8>, buf: std.bytes.Bytes }
+
+/// Sends new data through the filters from stage `k` on. At the end of a block the rest stays as it is.
+priv fn Frame.pass(mut f: Frame, k: u64, b: [u8], last: bool) {
+    if k == f.stages.len() {
+        f.plain.push_bytes(b)
+        return
+    }
+    f.stages[k].buf.push_bytes(b)
+    let g = f.stages[k].filter
+    let len = f.stages[k].buf.len()
+    let n = g.undo(mut f.stages[k].buf.slice_mut(0, len), f.stages[k].at, mut f.stages[k].past)
+    f.stages[k].filter = g
+    f.stages[k].at += n
+    if last { n = len }
+    let out: Vec<u8> = []
+    out.push_bytes(f.stages[k].buf.view_range(0, n))
+    f.stages[k].buf.consume(n)
+    f.pass(k + 1, out, last)
+}
+
+/// Data that was unpacked and that nobody used yet goes through the filters, too.
+pub fn Unpacker.start_filtered(mut u: Unpacker) fails { Failed } {
+    // What came before the first filtered block of this piece was put into `plain` by its header.
+    u.start = u.window.pos
+    u.count(u.frame.plain.len())?
+}
+
+pub fn Unpacker.next_filtered(mut u: Unpacker, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    u.frame.plain.clear()
+    u.frame.used = 0
+    while u.frame.plain.is_empty() && !u.ended {
+        u.window.make_room(std.u64.MAX)
+        u.frame.from = u.window.pos
+        while true {
+            match u.run_frame(d)? {
+                .Input => u.input.fill(d)?,
+                .Room => break,
+                .Nothing => { u.ended = true; break },
+            }
+        }
+        u.start = u.window.pos
+    }
+    u.count(u.frame.plain.len())?
+}
+
+pub fn Frame.new() -> Frame { Frame { sha: std.crypto.Sha256.new(), blocks: [], table: [], stages: [], plain: std.bytes.Bytes.new() } }
+
+pub fn Frame.start(mut f: Frame) {
+    f.step = .Head
+    f.inside = false
+    f.from = 0
+    f.stages.clear()
+    f.filtered = false
+}
+
+priv fn Frame.renew(mut f: Frame) {
+    f.crc = 0
+    f.crc64 = std.u64.MAX
+    f.sha.reset()
+    f.size = 0
+}
+
+@overflow(wrap)
+priv fn Frame.add(mut f: Frame, b: [u8]) {
+    f.size += b.len()
+    match f.sum {
+        .None => (),
+        .Crc32 => { f.crc = std.hash.crc32_from(f.crc, b) },
+        .Sha256 => f.sha.update(b),
+        .Crc64 => {
+            if f.table.is_empty() { f.table = crc64_table() }
+            let t = f.table.view_of()
+            let c = f.crc64
+            let i: u64 = 0
+            while i + 8 <= b.len() {
+                let v = c ^ std.bytes.load_u64_le(b, i)
+                c = t[1792 + (v & 255)] ^ t[1536 + (v >> 8 & 255)] ^ t[1280 + (v >> 16 & 255)] ^ t[1024 + (v >> 24 & 255)]
+                    ^ t[768 + (v >> 32 & 255)] ^ t[512 + (v >> 40 & 255)] ^ t[256 + (v >> 48 & 255)] ^ t[v >> 56]
+                i += 8
+            }
+            while i < b.len() {
+                c = t[(c ^ b[i].to_u64()) & 255] ^ (c >> 8)
+                i += 1
+            }
+            f.crc64 = c
+        },
+    }
+}
+
+pub fn Frame.sum64(mut f: Frame, b: [u8]) -> u64 {
+    f.renew()
+    f.sum = .Crc64
+    f.add(b)
+    ~f.crc64
+}
+
+/// For eight bytes at once.
+pub fn crc64_table() -> Vec<u64> {
+    let t: Vec<u64> = []
+    for i in 0..256 {
+        let c = i
+        for _ in 0..8 { c = if c & 1 == 1 { (c >> 1) ^ 0xc96c_5795_d787_0f42 } else { c >> 1 } }
+        t.push(c)
+    }
+    for k in 1..8 { for i in 0..256 { t.push(t[t[(k - 1) * 256 + i] & 255] ^ (t[(k - 1) * 256 + i] >> 8)) } }
+    t
+}
+
+/// The next step of a Gzip or XZ file.
+pub fn Unpacker.run_frame(mut u: Unpacker, d: Disk) -> Need needs { Watch, std.sys.Fs } fails { Failed } {
+    while true {
+        match u.frame.step {
+            .Head => {
+                let more = if u.method is .Gzip { u.gzip_head(d)? } else { u.xz_head(d)? }
+                if !more { return .Nothing }
+                u.frame.step = .Data
+                u.frame.from = u.window.pos
+            },
+            .Data => {
+                let at = u.input.at
+                let need = if u.method is .Gzip { u.inflate.run(mut u.window, mut u.input)? } else { u.lzma.run(mut u.window, mut u.input)? }
+                // The end of the data gives bytes back that an earlier piece had taken.
+                u.frame.before = u.frame.before + u.input.at - at
+                if u.frame.filtered {
+                    let had = u.frame.plain.len()
+                    let raw: Vec<u8> = []
+                    raw.push_bytes(u.window.buf.view_range(u.frame.from, u.window.pos))
+                    u.frame.pass(0, raw, need is .Nothing)
+                    let out: Vec<u8> = []
+                    out.push_bytes(u.frame.plain.view_range(had, u.frame.plain.len()))
+                    u.frame.add(out)
+                } else {
+                    u.frame.add(u.window.buf.view_range(u.frame.from, u.window.pos))
+                }
+                u.frame.from = u.window.pos
+                if !(need is .Nothing) { return need }
+                u.frame.step = .Tail
+            },
+            .Tail => {
+                if u.method is .Gzip { u.gzip_tail(d)? } else { u.xz_tail(d)? }
+                u.frame.step = .Head
+                if u.window.pos >= u.window.limit { return .Room }
+            },
+        }
+    }
+    .Nothing
+}
+
+/// The next `n` bytes of the file; `.None` when it ends before.
+priv fn Unpacker.take(mut u: Unpacker, d: Disk, n: u64) -> Option<Vec<u8>> needs { Watch, std.sys.Fs } fails { Failed } {
+    if u.input.buf.is_empty() { u.input.fill(d)? }
+    u.input.want(d, n)?
+    if u.input.at + n > u.input.real { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(u.input.buf.view_range(u.input.at, u.input.at + n))
+    u.input.at += n
+    .Some(out)
+}
+
+priv fn Unpacker.must_take(mut u: Unpacker, d: Disk, n: u64) -> Vec<u8> needs { Watch, std.sys.Fs } fails { Failed } {
+    match u.take(d, n)? { .Some(v) => v, .None => fail Failed { message: "the packed data ends too early" } }
+}
+
+/// `false` at the end of the file.
+priv fn Unpacker.gzip_head(mut u: Unpacker, d: Disk) -> bool needs { Watch, std.sys.Fs } fails { Failed } {
+    let first = u.take(d, 1)?
+    // Tapes fill the rest with zeros.
+    while u.frame.inside && first is .Some(v) && v[0] == 0 { first = u.take(d, 1)? }
+    if first is .None {
+        if u.frame.inside { return false }
+        fail Failed { message: "the packed data ends too early" }
+    }
+    let h = u.must_take(d, 9)?
+    if first is .Some(v) && v[0] != 0x1f { fail damaged() }
+    if h[0] != 0x8b || h[1] != 8 || h[2] & 0xe0 != 0 { fail damaged() }
+    if h[2] & 4 != 0 {
+        let n = u.must_take(d, 2)?
+        for _ in 0..u16_at(n, 0) { let _ = u.must_take(d, 1)? }
+    }
+    // The original name and a comment, each with a zero at the end.
+    for k in 0..2 {
+        if h[2] & (if k == 0 { 8 } else { 16 }) == 0 { continue }
+        while u.must_take(d, 1)?[0] != 0 { }
+    }
+    if h[2] & 2 != 0 { let _ = u.must_take(d, 2)? }
+    u.inflate.start(false)
+    u.window.known = 0
+    u.frame.renew()
+    u.frame.sum = .Crc32
+    u.frame.inside = true
+    true
+}
+
+priv fn Unpacker.gzip_tail(mut u: Unpacker, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    let t = u.must_take(d, 8)?
+    if u32_at(t, 0) != u.frame.crc.to_u64() || u32_at(t, 4) != u.frame.size & 0xffff_ffff { fail bad_sum() }
+}
+
+/// A number of XZ: seven bits in each byte.
+pub fn xz_number(b: [u8], mut at: u64) -> u64 fails { Failed } {
+    let v: u64 = 0
+    for i in 0..9 {
+        if at >= b.len() { fail damaged() }
+        let c = b[at].to_u64()
+        at += 1
+        v |= (c & 127) << (7 * i)
+        if c < 128 { return v }
+    }
+    fail damaged()
+}
+
+/// Goes to the next block, over the end of a stream and the header of the next one.
+priv fn Unpacker.xz_head(mut u: Unpacker, d: Disk) -> bool needs { Watch, std.sys.Fs } fails { Failed } {
+    while true {
+        if !u.frame.inside {
+            let first = u.take(d, 4)?
+            while !u.frame.blocks.is_empty() && first is .Some(v) && u32_at(v, 0) == 0 { first = u.take(d, 4)? }
+            let .Some(magic) = first else {
+                if u.frame.blocks.is_empty() { fail Failed { message: "the packed data ends too early" } }
+                return false
+            }
+            let h = u.must_take(d, 8)?
+            if u32_at(magic, 0) != 0x587a_37fd || h[0] != 0x5a || h[1] != 0 || h[2] != 0 { fail damaged() }
+            if std.hash.crc32(h.view_of()[2..4]).to_u64() != u32_at(h, 4) { fail damaged() }
+            u.frame.sum = match h[3] {
+                0 => .None,
+                1 => .Crc32,
+                4 => .Crc64,
+                10 => .Sha256,
+                _ => fail Failed { message: "its kind of checksum is not supported" },
+            }
+            u.frame.inside = true
+            u.frame.blocks.clear()
+        }
+        let n = u.must_take(d, 1)?[0].to_u64() * 4
+        if n == 0 {
+            u.xz_index(d)?
+            u.frame.inside = false
+            // Marks that there was a stream.
+            if u.frame.blocks.is_empty() { u.frame.blocks.push((0, 0)) }
+            continue
+        }
+        let h = u.must_take(d, n + 3)?
+        let whole: Vec<u8> = [(n / 4).to_u8()]
+        whole.push_bytes(h)
+        if std.hash.crc32(whole.view_of()[0..n]).to_u64() != u32_at(whole, n) { fail damaged() }
+        let b = whole.view_of()[0..n]
+        let flags = b[1].to_u64()
+        if flags & 0x3c != 0 { fail damaged() }
+        let at: u64 = 2
+        u.frame.packed = if flags & 0x40 != 0 { .Some(xz_number(b, mut at)?) } else { .None }
+        u.frame.unpacked = if flags & 0x80 != 0 { .Some(xz_number(b, mut at)?) } else { .None }
+        u.frame.stages.clear()
+        for _ in 0..flags & 3 {
+            let kind = xz_number(b, mut at)?
+            let len = xz_number(b, mut at)?
+            let props = cut(b, at, len)?
+            at += len
+            let wrong = Failed { message: "its filters are not supported" }
+            let filter: Filter = match kind {
+                3 => { if len != 1 { fail damaged() }; .Delta { distance: props[0].to_u64() + 1 } },
+                4 => .X86 { mask: 0, last: 0xffff_fffb },
+                5 => .PowerPc,
+                6 => .Ia64,
+                7 => .Arm,
+                8 => .Thumb,
+                9 => .Sparc,
+                10 => .Arm64,
+                11 => .RiscV,
+                _ => fail wrong,
+            }
+            let start: u64 = 0
+            if kind != 3 && len > 0 {
+                if len != 4 { fail damaged() }
+                start = u32_at(props, 0)
+                if start > 0 && kind == 4 { fail Failed { message: "its filters are not supported" } }
+            }
+            u.frame.stages.insert(0, Stage { filter, at: start, past: Vec.filled(256, 0u8), buf: std.bytes.Bytes.new() }) catch { _ => () }
+        }
+        let id = xz_number(b, mut at)?
+        if id != 0x21 { fail Failed { message: "its filters are not supported" } }
+        if !u.frame.stages.is_empty() && !u.frame.filtered {
+            u.frame.filtered = true
+            u.frame.plain.clear()
+            u.frame.used = 0
+            // Blocks before this one had no filters; what is left of them comes first.
+            if u.window.pos > u.start { u.frame.plain.push_bytes(u.window.buf.view_range(u.start, u.window.pos)) }
+        }
+        if xz_number(b, mut at)? != 1 || at >= b.len() { fail damaged() }
+        let dict = u.lzma.start2(b[at..at + 1])?
+        // The window can only grow, so the data that waits in it stays.
+        u.window.widen(dict)
+        u.window.known = 0
+        u.frame.renew()
+        u.frame.head = n + 4
+        u.frame.before = 0
+        return true
+    }
+    false
+}
+
+priv fn Unpacker.xz_tail(mut u: Unpacker, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    let n = u.frame.before
+    if u.frame.packed is .Some(want) && want != n { fail damaged() }
+    if u.frame.unpacked is .Some(want) && want != u.frame.size { fail damaged() }
+    for v in u.must_take(d, (4 - n % 4) % 4)? { if v != 0 { fail damaged() } }
+    let len: u64 = match u.frame.sum { .None => 0, .Crc32 => 4, .Crc64 => 8, .Sha256 => 32 }
+    let sum = u.must_take(d, len)?
+    let good = match u.frame.sum {
+        .None => true,
+        .Crc32 => u32_at(sum, 0) == u.frame.crc.to_u64(),
+        .Crc64 => u64_at(sum, 0) == ~u.frame.crc64,
+        .Sha256 => u.frame.sha.finish() == [sum[0], sum[1], sum[2], sum[3], sum[4], sum[5], sum[6], sum[7], sum[8], sum[9], sum[10], sum[11], sum[12], sum[13], sum[14], sum[15],
+            sum[16], sum[17], sum[18], sum[19], sum[20], sum[21], sum[22], sum[23], sum[24], sum[25], sum[26], sum[27], sum[28], sum[29], sum[30], sum[31]],
+    }
+    if !good { fail bad_sum() }
+    u.frame.blocks.push((u.frame.head + n + len, u.frame.size))
+}
+
+/// The index and the end of a stream; both have to fit to the blocks.
+priv fn Unpacker.xz_index(mut u: Unpacker, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    let all: Vec<u8> = [0]
+    let count = u.xz_next(d, mut all)?
+    if count != u.frame.blocks.len() { fail damaged() }
+    for k in 0..count {
+        let packed = u.xz_next(d, mut all)?
+        let size = u.xz_next(d, mut all)?
+        if u.frame.blocks[k] != (packed, size) { fail damaged() }
+    }
+    while all.len() % 4 != 0 {
+        if u.must_take(d, 1)?[0] != 0 { fail damaged() }
+        all.push_byte(0)
+    }
+    let t = u.must_take(d, 16)?
+    if std.hash.crc32(all).to_u64() != u32_at(t, 0) || (u32_at(t, 8) + 1) * 4 != all.len() + 4 || t[14] != 'Y' || t[15] != 'Z' { fail damaged() }
+}
+
+priv fn Unpacker.xz_next(mut u: Unpacker, d: Disk, mut all: Vec<u8>) -> u64 needs { Watch, std.sys.Fs } fails { Failed } {
+    let from = all.len()
+    while true {
+        let v = u.must_take(d, 1)?
+        all.push_byte(v[0])
+        if v[0] < 128 { break }
+        if all.len() > from + 9 { fail damaged() }
+    }
+    let at = from
+    xz_number(all, mut at)?
+}

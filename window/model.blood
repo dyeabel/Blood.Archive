@@ -1,0 +1,523 @@
+/// What the window knows: where it is, what is selected, and which work is under way.
+namespace arcwin
+
+/// A line of the table.
+pub struct Row {
+    /// As it is shown; with folders when they are not on the screen.
+    pub name: str
+    /// Where it is: on the disk, or in the archive.
+    pub path: str
+    pub folder: bool = false
+    pub size: u64 = arc.NONE
+    pub packed: u64 = arc.NONE
+    pub time: i64 = 0
+    pub date: str = ""
+    pub kind: str = ""
+    /// A drive or a folder of Windows, which stays as it is.
+    pub fixed: bool = false
+    /// Its number in the archive; `arc.NONE` for a folder without an entry of its own.
+    pub entry: u64 = arc.NONE
+}
+
+/// An entry of an archive.
+pub struct Thing {
+    pub name: str
+    pub folder: bool
+    pub size: u64
+    pub packed: u64
+    pub time: i64
+    pub crc: Option<u32>
+    pub method: str
+    pub locked: bool
+    pub problem: str
+}
+
+pub struct Listing {
+    pub archive: str
+    pub format: str
+    pub can_change: bool
+    pub things: Vec<Thing>
+    pub warnings: Vec<str>
+    /// The archive on the disk, with all its parts.
+    pub weight: u64
+}
+
+/// An open archive. An archive in an archive follows the one that it is in.
+pub struct Shelf {
+    pub list: Listing
+    pub password: str
+    pub names: arc.Names
+    /// The folder on the screen, "" for the top.
+    pub folder: str = ""
+    /// Its name in the outer archive.
+    pub entry: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum With { Default, Choose, Editor, Inside, Drag }
+
+@derive(Copy, Eq)
+pub enum Into { Here, Folder, Smart }
+
+@derive(Copy)
+pub struct Plan {
+    pub format: arc.Format = .Zip
+    pub level: arc.Level = .Normal
+    /// In MB, 0 for automatic.
+    pub dictionary: u64 = 0
+    pub solid: bool = true
+    /// 0 for all processors.
+    pub threads: u64 = 0
+    /// In MB, 0 for a single file.
+    pub part: u64 = 0
+    pub verify: bool = true
+    pub recycle: bool = false
+}
+
+/// One archive of several that are extracted together.
+pub struct Parcel {
+    pub archive: str
+    /// The folder of an earlier try.
+    pub dest: str = ""
+    pub done: bool = false
+    pub too_large: bool = false
+    pub result: str = ""
+}
+
+/// Work for a thread. It is kept, so that it can be repeated with a password or an answer.
+pub enum Job {
+    Open { archive: str, entry: str }
+    Extract { archive: str, into: Into, dest: str, only: Vec<str>, existing: arc.Existing, unlimited: bool }
+    Edit { archive: str, change: arc.Edit, level: arc.Level }
+    Several { parcels: Vec<Parcel>, dest: str, unlimited: bool }
+    Create { inputs: Vec<str>, output: str, plan: Plan, replace: bool }
+    Test { archives: Vec<str> }
+    Unpack { archive: str, entries: Vec<str>, with: With, unlimited: bool }
+    Sums { paths: Vec<str> }
+}
+
+pub struct Order {
+    pub job: Job
+    pub password: str = ""
+    pub names: arc.Names = .Auto
+    /// The bytes that the job will go through, when the window knows; for the progress.
+    pub total: u64 = 0
+}
+
+pub struct SumRow { pub path: str, pub size: u64, pub crc: str, pub sha: str, pub problem: str }
+
+pub enum News { None, Checking, Latest, Loading { version: str }, Ready { version: str }, Page { version: str }, Failed { why: str } }
+
+pub enum Answer {
+    Folder { folder: str, rows: Vec<Row>, problem: str }
+    Opened { order: Order, list: Listing }
+    Done { order: Order, text: str, notes: Vec<str>, list: Option<Listing> }
+    Summed { rows: Vec<SumRow> }
+    Unpacked { order: Order, files: Vec<str> }
+    Parcel { archive: str, dest: str, done: bool, too_large: bool, result: str }
+    Failed { order: Order, why: str }
+    Update { news: News }
+}
+
+/// Things that only the loop around the window can do.
+pub enum Wish {
+    Read
+    Arrange
+    Start { order: Order }
+    Choose { pick: Pick, title: str, folder: str, then: Then }
+    Launch { path: str, with: With }
+    Drag { files: Vec<str> }
+    Web { address: str }
+    Reveal { path: str }
+    Recycle { paths: Vec<str> }
+    NewFolder { path: str }
+    Move { from: str, to: str }
+    CopyText { text: str }
+    CopyFiles { paths: Vec<str> }
+    PasteFiles
+    PasteSecret
+    Save
+    Menu { on: bool }
+    Types { on: bool }
+    DefaultApps
+    Update { asked: bool }
+    Restart
+    Stop
+    Focus { field: u8 }
+    Quit
+}
+
+/// What chosen files are for.
+@derive(Copy, Eq)
+pub enum Then { Rar, Open, Pack, PackMore, AddFiles, UpdateFrom, ExtractAll, ExtractSelected, Several, SeveralInto, Output, Editor }
+
+/// A copy of a file from an archive that another program has open.
+pub struct Opened {
+    pub archive: str
+    pub password: str
+    pub names: arc.Names
+    pub entry: str
+    pub file: str
+    pub can_change: bool
+    /// Time and size of the version that the archive has, and of the last look.
+    pub saved: (i64, u64)
+    pub seen: (i64, u64)
+    pub changed: bool = false
+    /// Save without asking.
+    pub always: bool = false
+    /// An archive that this window shows; it is asked about once it is left.
+    pub shown: bool = false
+}
+
+pub enum Dialog {
+    None
+    Create
+    Several { password: bool }
+    Password { order: Order, wrong: bool }
+    Exists { order: Order, name: str }
+    TooLarge { order: Order }
+    Rename { path: str, disk: bool }
+    NewFolder
+    Delete { paths: Vec<str>, disk: bool }
+    Add { inputs: Vec<str>, mode: arc.AddMode }
+    Risky { path: str, disk: bool }
+    Names
+    Sums { rows: Vec<SumRow> }
+    Notes { title: str, lines: Vec<str> }
+    /// A file that another program has changed.
+    SaveBack { at: u64 }
+    Leaving
+    Settings
+    About
+}
+
+@derive(Copy, Eq)
+pub enum Column { Name, Size, Packed, Kind, Modified }
+
+@derive(Copy, Eq)
+pub enum Menu { None, Extract, More, Row, Format, Dictionary, Threads, Part, Names }
+
+pub const FILTER: u8 = 0
+pub const PATH: u8 = 1
+/// The text and the password of a dialog.
+pub const TEXT_FIELD: u8 = 2
+pub const SECRET: u8 = 3
+pub const EDITOR: u8 = 4
+
+pub const ROW: f32 = 32.0
+
+pub struct State {
+    pub shelves: Vec<Shelf> = []
+    /// The folder on the disk, "" for the drives.
+    pub folder: str = ""
+    pub items: Vec<Row> = []
+    pub problem: str = ""
+
+    pub rows: Vec<Row> = []
+    pub marked: Vec<bool> = []
+    pub marks: u64 = 0
+    pub cursor: u64 = 0
+    pub anchor: u64 = 0
+    pub offset: f32 = 0.0
+    pub width: f32 = 1080.0
+    pub height: f32 = 700.0
+    pub column: Column = .Name
+    pub reverse: bool = false
+    /// The path to select once the rows are there.
+    pub wanted: str = ""
+    /// Where the mouse went down on a row.
+    pub press: Option<(f32, f32)> = .None
+
+    pub flat: bool = false
+    pub hidden: bool = false
+    pub info: bool = true
+    pub dark: bool = true
+    pub editor: str = ""
+    /// The Rar.exe of WinRAR, when there is one.
+    pub rar: str = ""
+    pub presets: Vec<Plan> = []
+    pub updates: bool = true
+    pub in_menu: bool = false
+    pub in_types: bool = false
+    pub filter: ui.TextField = ui.TextField {}
+    pub place: ui.TextField = ui.TextField {}
+    pub typing: bool = false
+    pub text: ui.TextField = ui.TextField {}
+    pub program: ui.TextField = ui.TextField {}
+    pub secret: str = ""
+    pub plain: bool = false
+
+    pub busy: bool = false
+    pub task: str = ""
+    pub total: u64 = 0
+    pub done: u64 = 0
+    pub rate: str = ""
+    pub stopping: bool = false
+    pub toast: str = ""
+    pub bad: bool = false
+    pub dialog: Dialog = .None
+    pub menu: Menu = .None
+    pub menu_x: f32 = 0.0
+    pub menu_y: f32 = 0.0
+    pub plan: Plan = Plan {}
+    pub inputs: Vec<str> = []
+    /// Whether the only input is a file, which can be packed without a TAR.
+    pub one_file: bool = false
+    pub more: bool = false
+    pub parcels: Vec<Parcel> = []
+    pub parcels_into: str = ""
+    pub opened: Vec<Opened> = []
+    /// The opened file that goes back into its archive now.
+    pub saving: Option<u64> = .None
+    pub after_quit: bool = false
+    pub news: News = .None
+    pub processors: u64 = 1
+
+    /// The small window for the commands of Explorer: what is left to do, and how it went.
+    pub quick: bool = false
+    pub queue: Vec<Order> = []
+    pub results: Vec<(str, str, bool)> = []
+    pub quick_title: str = ""
+
+    /// For a picture: nothing is asked and nothing is saved.
+    pub scene: bool = false
+
+    pub wishes: Vec<Wish> = []
+    /// The text field that a dialog wants the keyboard for, when no click opened it.
+    pub focus: Option<u8> = .None
+}
+
+pub fn State.wish(mut s: State, move w: Wish) { s.wishes.push(move w) }
+
+/// Whether an archive is on the screen.
+pub fn State.inside(s: State) -> bool { !s.shelves.is_empty() }
+
+pub fn State.can_change(s: State) -> bool { s.inside() && s.shelves[s.shelves.len() - 1].list.can_change }
+
+pub fn State.chosen(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.marked.len() { if s.marked[i] { out.push(i) } }
+    out
+}
+
+pub fn State.chosen_paths(s: State) -> Vec<str> { s.chosen().map({ i => s.rows[i].path.clone() }) }
+
+/// The only selected row.
+pub fn State.single(s: State) -> Option<u64> {
+    if s.marks != 1 { return .None }
+    let c = s.chosen()
+    .Some(c[0])
+}
+
+/// How much of the table is on the screen.
+pub fn State.room(s: State) -> f32 {
+    let h = s.height - TOP - PATHS - HEAD - STATUS - if s.busy { JOB } else { 0.0 }
+    if h < ROW { ROW } else { h }
+}
+
+pub fn State.keep_offset(mut s: State) {
+    let most = s.rows.len().to_f32() * ROW - s.room() + 8.0
+    if s.offset > most { s.offset = most }
+    if s.offset < 0.0 { s.offset = 0.0 }
+}
+
+pub fn State.show_cursor(mut s: State) {
+    let top = s.cursor.to_f32() * ROW
+    if top < s.offset { s.offset = top }
+    if top + ROW > s.offset + s.room() { s.offset = top + ROW - s.room() }
+    s.keep_offset()
+}
+
+pub fn State.unmark(mut s: State) {
+    s.marked = Vec.filled(s.rows.len(), false)
+    s.marks = 0
+}
+
+pub fn State.mark(mut s: State, i: u64, on: bool) {
+    if i >= s.marked.len() || s.marked[i] == on { return }
+    s.marked[i] = on
+    if on { s.marks += 1 } else { s.marks -= 1 }
+}
+
+/// Like Explorer: a click selects one, Ctrl adds or removes one, Shift takes everything from the last one.
+pub fn State.click(mut s: State, i: u64, shift: bool, ctrl: bool) {
+    if i >= s.rows.len() { return }
+    if shift {
+        if !ctrl { s.unmark() }
+        let a = std.num.min(s.anchor, i)
+        let b = std.num.max(s.anchor, i)
+        for k in a..b + 1 { s.mark(k, true) }
+    } else {
+        if ctrl { let on = !s.marked[i]; s.mark(i, on) } else { s.unmark(); s.mark(i, true) }
+        s.anchor = i
+    }
+    s.cursor = i
+}
+
+pub fn State.say(mut s: State, text: str) { s.toast = text.clone(); s.bad = false }
+pub fn State.complain(mut s: State, text: str) { s.toast = sentence(text); s.bad = true }
+
+/// With a capital letter at the start.
+pub fn sentence(t: str) -> str {
+    if t.is_empty() || t.byte(0) < 'a' || t.byte(0) > 'z' { return t.clone() }
+    let first = std.text.ascii_upper_str(t[0..1].clone())
+    "$first${t[1..t.len()]}"
+}
+
+/// The last part of a path.
+pub fn leaf(path: str) -> str {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' && path.byte(start - 1) != '\\' { start -= 1 }
+    path[start..end].clone()
+}
+
+/// The folder that a path is in: "C:\" for "C:\a", "" for "C:\" and for a name in the top of an archive.
+pub fn above(path: str) -> str {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') { end -= 1 }
+    while end > 0 && path.byte(end - 1) != '/' && path.byte(end - 1) != '\\' { end -= 1 }
+    if end == 0 { return "" }
+    if end == 3 && path.byte(1) == ':' { return path[0..3].clone() }
+    let t = path[0..end - 1].clone()
+    if t == "\\" { "" } else { t }
+}
+
+/// `name` in `folder` on the disk.
+pub fn joined(folder: str, name: str) -> str {
+    if folder.is_empty() || folder.ends_with("\\") || folder.ends_with("/") { "$folder$name" } else { "$folder\\$name" }
+}
+
+/// `12,345,678`
+pub fn exact(n: u64) -> str {
+    let t = "$n"
+    let out = ""
+    for i in 0..t.len() {
+        if i > 0 && (t.len() - i) % 3 == 0 { out.push(",") }
+        out.push(t[i..i + 1].clone())
+    }
+    out
+}
+
+pub fn count(n: u64, one: str, more: str) -> str { if n == 1 { "1 $one" } else { "${exact(n)} $more" } }
+
+/// `PNG file`
+pub fn kind_of(name: str, folder: bool) -> str {
+    if folder { return "Folder" }
+    let e = arc.extension(name)
+    if e.is_empty() || e.len() > 12 { "File" } else { "${std.text.ascii_upper_str(e)} file" }
+}
+
+/// Whether the name says that it is an archive.
+pub fn is_archive(name: str) -> bool {
+    if !(arc.format_by_name(name) is .None) { return true }
+    arc.extension(name) is "rar" | "iso" | "cab" | "msi" | "wim" | "esd" | "swm" | "001" | "jar" | "apk" | "epub" | "whl" | "zipx"
+}
+
+/// Programs, scripts and other files that can do anything once they are opened.
+pub fn is_risky(name: str) -> bool {
+    arc.extension(name) is "exe" | "com" | "scr" | "pif" | "bat" | "cmd" | "ps1" | "psm1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "wsc" | "hta" | "msi" | "msp" | "msu" | "msc"
+        | "cpl" | "dll" | "ocx" | "sys" | "drv" | "reg" | "inf" | "lnk" | "url" | "scf" | "jar" | "chm" | "hlp" | "gadget" | "application" | "appref-ms" | "appx" | "msix" | "settingcontent-ms"
+        | "library-ms" | "search-ms" | "diagcab" | "ade" | "adp" | "mde" | "crt" | "cer" | "ws" | "sct" | "shb" | "shs" | "isp" | "vb" | "bas" | "docm" | "xlsm" | "pptm" | "py" | "pyw" | "sh"
+}
+
+/// Why Windows would not take a name; empty when it does.
+pub fn name_problem(name: str) -> str {
+    if name.trim().is_empty() || name == "." || name == ".." { return "Type a name" }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 0x20 || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*' {
+            return "A name cannot contain < > : \" / \\ | ? *"
+        }
+    }
+    if name.ends_with(".") || name.ends_with(" ") { return "A name cannot end with a dot or a space" }
+    ""
+}
+
+/// Fills the table from the disk or from the archive.
+pub fn State.arrange(mut s: State) needs { std.sys.Clock } {
+    let rows: Vec<Row> = []
+    let find = std.text.ascii_lower_str(s.filter.value.trim())
+    if s.shelves.is_empty() {
+        for r in s.items { if find.is_empty() || std.text.ascii_lower_str(r.name).contains(find) { rows.push(r.clone()) } }
+    } else {
+        let shelf = s.shelves[s.shelves.len() - 1]
+        let base = if shelf.folder.is_empty() { "" } else { "${shelf.folder}/" }
+        let flat = s.flat || !find.is_empty()
+        let folders: Map<str, u64> = Map.new()
+        for i in 0..shelf.list.things.len() {
+            let t = shelf.list.things[i]
+            if !t.name.starts_with(base) { continue }
+            let from = base.len()
+            while from < t.name.len() && t.name.byte(from) == '/' { from += 1 }
+            let end = t.name.len()
+            while end > from && t.name.byte(end - 1) == '/' { end -= 1 }
+            if end == from { continue }
+            let rest = t.name[from..end].clone()
+            if flat {
+                if t.folder && find.is_empty() { continue }
+                if !find.is_empty() && !std.text.ascii_lower_str(rest).contains(find) { continue }
+                rows.push(row_of(t, i, rest))
+                continue
+            }
+            let cut: u64 = 0
+            while cut < rest.len() && rest.byte(cut) != '/' { cut += 1 }
+            if cut == rest.len() && !t.folder { rows.push(row_of(t, i, rest)); continue }
+            let name = rest[0..cut].clone()
+            let at: u64 = match try folders.get(name) {
+                .Ok(a) => a,
+                .Err(_) => {
+                    let path = t.name[0..from + cut].clone()
+                    let _ = folders.put(name.clone(), rows.len())
+                    rows.push(Row { name: name.clone(), path, folder: true, size: 0, packed: 0, kind: "Folder" })
+                    rows.len() - 1
+                },
+            }
+            if cut == rest.len() {
+                rows[at].time = t.time
+                rows[at].entry = i
+            } else {
+                if t.size != arc.NONE { rows[at].size += t.size }
+                if t.packed != arc.NONE { rows[at].packed += t.packed }
+            }
+        }
+    }
+    let column = s.column
+    let keys: Vec<(bool, u64, str, u64)> = []
+    for i in 0..rows.len() {
+        let time = rows[i].time
+        if time != 0 { rows[i].date = arc.date_text(std.time.Timestamp { ns: time })[0..16].clone() }
+        let r = rows[i]
+        let number: u64 = match column {
+            .Size => if r.size == arc.NONE { 0 } else { r.size },
+            .Packed => if r.packed == arc.NONE { 0 } else { r.packed },
+            .Modified => std.num.max(r.time, 0).to_u64(),
+            _ => 0,
+        }
+        let low = std.text.ascii_lower_str(r.name)
+        // Folders stay above the files whichever way the rest is sorted.
+        keys.push((r.folder == s.reverse, number, if column is .Kind { "${r.kind}/$low" } else { low }, i))
+    }
+    // The drives have an order of their own.
+    if s.inside() || !s.folder.is_empty() || !(column is .Name) { std.slice.sort(mut keys.view_of_mut()) }
+    let sorted: Vec<Row> = []
+    for k in 0..keys.len() {
+        let (_, _, _, i) = keys[if s.reverse { keys.len() - 1 - k } else { k }]
+        sorted.push(rows[i].clone())
+    }
+    s.rows = move sorted
+    s.unmark()
+    s.cursor = 0
+    s.anchor = 0
+    if s.wanted.is_empty() { s.offset = 0.0 } else {
+        for i in 0..s.rows.len() { if s.rows[i].path == s.wanted { s.click(i, false, false); break } }
+        s.wanted = ""
+        s.show_cursor()
+    }
+}
+
+priv fn row_of(t: Thing, i: u64, name: str) -> Row {
+    Row { name: name.clone(), path: t.name.clone(), folder: t.folder, size: if t.folder { 0 } else { t.size }, packed: if t.folder { 0 } else { t.packed }, time: t.time, kind: kind_of(name, t.folder), entry: i }
+}
+pub const PROJECT: str = "https://github.com/dyeabel/Blood.Archive"

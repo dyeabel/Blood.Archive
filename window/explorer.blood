@@ -1,0 +1,255 @@
+/// The commands in the menu of Explorer, and the list of programs that Windows offers for archives. Everything is under the user's own key and can be removed again.
+///
+/// Windows would start a plain command once for every selected file. A command with a class gets the whole selection at once instead: Windows starts this program as the server of that class and hands it the list.
+namespace arcwin
+
+pub const SERVER: str = "--explorer-command"
+
+/// Name, text, and whether it is only for archives; in the order of the menu.
+pub const COMMANDS: [(str, str, bool); 9] = [
+    ("open", "Open Archive", true), ("extract-files", "Extract Files...", true), ("extract-here", "Extract Here", true), ("extract-to-folder", "Extract to Folder", true), ("test", "Test Archive", true),
+    ("add", "Add to Archive...", false), ("add-7z", "Add to .7z Archive", false), ("add-zip", "Add to .zip Archive", false), ("checksums", "CRC-32 and SHA-256", false),
+]
+
+/// Windows installs from .msi files, so they only get the menu.
+priv const MSI: str = ".msi"
+priv const ENDINGS: [str; 17] = [".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".zst", ".tzst", ".xz", ".txz", ".bz2", ".tbz2", ".iso", ".cab", ".wim", ".001", ".msi"]
+priv const NAME: str = "Blood.Archive"
+priv const APP: str = "Classes\\Applications\\blood-archive-desktop.exe"
+priv const KIND: str = "BloodArchive.File"
+priv const CAPABILITIES: str = "Blood.Archive\\Capabilities"
+priv const ALL_FILES: str = "Classes\\AllFilesystemObjects\\shell"
+
+/// The class of a command. Never give the number of one to another.
+pub fn class_of(n: u64) -> str { "e872c2a7-ccbd-4923-a6c2-7bc88b412a0$n" }
+
+priv fn number_of(name: str) -> Option<u64> {
+    for i in 0..9 { if COMMANDS[i].0 == name { return .Some(i) } }
+    .None
+}
+
+priv fn shell_of(ending: str) -> str { "Classes\\SystemFileAssociations\\$ending\\shell" }
+
+/// `base` is "Software"; the test has a key of its own.
+priv fn submenu(base: str, shell: str, exe: str, archives: bool) -> bool needs { Desk } {
+    let menu = "$base\\$shell\\$NAME"
+    let ok = Desk.write_key(menu, "MUIVerb", NAME)
+    ok = Desk.write_key(menu, "Icon", "$exe,0") && ok
+    // Empty: the commands are in the key `shell` below.
+    ok = Desk.write_key(menu, "SubCommands", "") && ok
+    ok = Desk.write_key(menu, "MultiSelectModel", "Player") && ok
+    for i in 0..9 {
+        let (name, text, only) = COMMANDS[i]
+        if only && !archives { continue }
+        // Windows sorts them by the name of the key.
+        let key = "$menu\\shell\\0$i.$name"
+        ok = Desk.write_key(key, "MUIVerb", text) && ok
+        ok = Desk.write_key(key, "MultiSelectModel", "Player") && ok
+        ok = Desk.write_key("$key\\command", "DelegateExecute", "{${class_of(i)}}") && ok
+    }
+    ok
+}
+
+pub fn add_menu(base: str, exe: str) -> bool needs { Desk } {
+    let ok = remove_menu(base)
+    for i in 0..9 {
+        let class = "$base\\Classes\\CLSID\\{${class_of(i)}}"
+        ok = Desk.write_key(class, "", "$NAME: ${COMMANDS[i].1}") && ok
+        ok = Desk.write_key("$class\\LocalServer32", "", "\"$exe\" $SERVER ${COMMANDS[i].0}") && ok
+    }
+    ok = submenu(base, ALL_FILES, exe, false) && ok
+    // The list under Open with
+    ok = Desk.write_key("$base\\$APP", "FriendlyAppName", NAME) && ok
+    ok = Desk.write_key("$base\\$APP\\DefaultIcon", "", "$exe,0") && ok
+    ok = Desk.write_key("$base\\$APP\\shell\\open\\command", "", "\"$exe\" \"%1\"") && ok
+    for e in ENDINGS {
+        ok = Desk.write_key("$base\\$APP\\SupportedTypes", e, "") && ok
+        ok = submenu(base, shell_of(e), exe, true) && ok
+    }
+    ok
+}
+
+pub fn remove_menu(base: str) -> bool needs { Desk } {
+    let ok = Desk.remove_key("$base\\$APP")
+    ok = Desk.remove_key("$base\\$ALL_FILES\\$NAME") && ok
+    for e in ENDINGS { ok = Desk.remove_key("$base\\${shell_of(e)}\\$NAME") && ok }
+    for i in 0..9 { ok = Desk.remove_key("$base\\Classes\\CLSID\\{${class_of(i)}}") && ok }
+    ok
+}
+
+/// Windows then lists the program in Default apps and under Open with. Only the user can pick the default.
+pub fn add_types(base: str, exe: str) -> bool needs { Desk } {
+    let class = "$base\\Classes\\$KIND"
+    let ok = Desk.write_key(class, "", "Archive")
+    ok = Desk.write_key("$class\\DefaultIcon", "", "$exe,0") && ok
+    ok = Desk.write_key("$class\\shell\\open\\command", "", "\"$exe\" \"%1\"") && ok
+    ok = Desk.write_key("$base\\$CAPABILITIES", "ApplicationName", NAME) && ok
+    ok = Desk.write_key("$base\\$CAPABILITIES", "ApplicationDescription", "Opens, creates, and changes archives") && ok
+    ok = Desk.write_key("$base\\$CAPABILITIES", "ApplicationIcon", "$exe,0") && ok
+    for e in ENDINGS {
+        if e == MSI { continue }
+        ok = Desk.write_key("$base\\$CAPABILITIES\\FileAssociations", e, KIND) && ok
+        ok = Desk.write_key("$base\\Classes\\$e\\OpenWithProgids", KIND, "") && ok
+    }
+    Desk.write_key("$base\\RegisteredApplications", NAME, "Software\\$CAPABILITIES") && ok
+}
+
+pub fn remove_types(base: str) -> bool needs { Desk } {
+    let ok = Desk.remove_value("$base\\RegisteredApplications", NAME)
+    for e in ENDINGS { ok = Desk.remove_value("$base\\Classes\\$e\\OpenWithProgids", KIND) && ok }
+    ok = Desk.remove_key("$base\\$NAME") && ok
+    Desk.remove_key("$base\\Classes\\$KIND") && ok
+}
+
+pub fn has_menu() -> bool needs { Desk } { Desk.read_key("Software\\$ALL_FILES\\$NAME", "MUIVerb") is .Some(_) }
+pub fn has_types() -> bool needs { Desk } { Desk.read_key("Software\\$CAPABILITIES", "ApplicationName") is .Some(_) }
+
+pub fn set_menu(on: bool) -> bool needs { Desk } {
+    let ok = if on { add_menu("Software", Desk.own_path()) } else { remove_menu("Software") }
+    Desk.types_changed()
+    ok
+}
+
+pub fn set_types(on: bool) -> bool needs { Desk } {
+    let ok = if on { add_types("Software", Desk.own_path()) } else { remove_types("Software") }
+    Desk.types_changed()
+    ok
+}
+
+/// A portable program may have been moved: then its commands lead to where it is now. Those of another copy that is still there stay.
+pub fn repair() needs { Desk, std.sys.Fs } {
+    if program_lost("Software\\Classes\\CLSID\\{${class_of(0)}}\\LocalServer32") { let _ = set_menu(true) }
+    if program_lost("Software\\Classes\\$KIND\\shell\\open\\command") { let _ = set_types(true) }
+}
+
+priv fn program_lost(key: str) -> bool needs { Desk, std.sys.Fs } {
+    let .Some(command) = Desk.read_key(key, "") else { return false }
+    let parts = command.split("\"")
+    parts.len() > 2 && (try std.sys.Fs.exists(parts[1])) is .Ok(false)
+}
+
+// ---- The server ----
+//
+// One block of memory holds the three objects, which live as long as the program. Each has the address of its methods and
+// then the address of the block. After them come the selection and whether the command may run.
+
+priv const FACTORY: u64 = 0
+priv const COMMAND: u64 = 16
+priv const PICKED: u64 = 32
+priv const ITEMS: u64 = 48
+priv const RUN: u64 = 56
+
+priv const LIST: str = "b63ea76d-1f85-456f-a19c-48159efa858b"
+priv const NO_INTERFACE: i32 = -2_147_467_262
+priv const FAILURE: i32 = -2_147_467_259
+
+priv fn is_id(at: u64, id: str) -> bool needs { Win } {
+    let b: [u8; 16] = [0u8; 16]
+    Win.peek(mut b[0..16], at, 16)
+    b == guid(id)
+}
+
+priv fn ask_object(this: u64, iid: u64, out: u64) -> i32 needs { Win } {
+    let block = peek64(this + 8)
+    let factory = this == block + FACTORY
+    let at: u64 = if is_id(iid, "00000000-0000-0000-c000-000000000046") { this }
+        else if factory && is_id(iid, "00000001-0000-0000-c000-000000000046") { this }
+        else if !factory && is_id(iid, "7f9185b0-cb92-43c5-80a9-92277a4f7b54") { block + COMMAND }
+        else if !factory && is_id(iid, "1c9cd5bb-98e9-4491-a60f-31aacc72b83c") { block + PICKED }
+        else { 0 }
+    poke64(out, at)
+    if at == 0 { NO_INTERFACE } else { 0 }
+}
+
+@c_fn("arcwin_query")
+pub fn com_query(this: u64, iid: u64, out: u64) -> i32 needs { Win } { ask_object(this, iid, out) }
+
+/// The objects are never given back, so nobody counts.
+@c_fn("arcwin_count")
+pub fn com_count(_this: u64) -> u32 { 2 }
+
+@c_fn("arcwin_create")
+pub fn com_create_command(this: u64, outer: u64, iid: u64, out: u64) -> i32 needs { Win } {
+    poke64(out, 0)
+    // CLASS_E_NOAGGREGATION
+    if outer != 0 { return -2_147_221_232 }
+    ask_object(peek64(this + 8) + COMMAND, iid, out)
+}
+
+/// The key state, the place of the mouse and so on; nothing here needs them.
+@c_fn("arcwin_ignore")
+pub fn com_ignore(_this: u64, _what: u64) -> i32 { 0 }
+
+/// A function that Windows calls cannot call the list itself, so the list is packed into a stream, which keeps it.
+@c_fn("arcwin_select")
+pub fn com_select(this: u64, items: u64) -> i32 needs { Win } {
+    let block = peek64(this + 8)
+    poke64(block + ITEMS, 0)
+    if items == 0 { return 0 }
+    let id = guid(LIST)
+    Win.pack_object(id[0..16], items, block + ITEMS)
+}
+
+/// Nobody asks for the selection back.
+@c_fn("arcwin_selected")
+pub fn com_selected(_this: u64, _iid: u64, out: u64) -> i32 needs { Win } {
+    poke64(out, 0)
+    FAILURE
+}
+
+/// Explorer waits for this call, so the list is read later.
+@c_fn("arcwin_run")
+pub fn com_run(this: u64) -> i32 needs { Win } {
+    poke64(peek64(this + 8) + RUN, 1)
+    Win.post_quit(0)
+    0
+}
+
+priv fn methods(calls: Vec<u64>) -> u64 needs { Win } {
+    let at = Win.take(0x40, calls.len() * 8)
+    for i in 0..calls.len() { poke64(at + i * 8, calls[i]) }
+    at
+}
+
+/// The block with the three objects.
+pub fn make_server() -> u64 needs { Win } {
+    let query = Win.call_query().raw()
+    let one = Win.call_count().raw()
+    let skip = Win.call_ignore().raw()
+    let block = Win.take(0x40, 64)
+    let tables = [
+        (FACTORY, methods([query, one, one, Win.call_create().raw(), skip])),
+        (COMMAND, methods([query, one, one, skip, skip, skip, skip, skip, skip, Win.call_run().raw()])),
+        (PICKED, methods([query, one, one, Win.call_select().raw(), Win.call_selected().raw()])),
+    ]
+    for (at, table) in tables { poke64(block + at, table); poke64(block + at + 8, block) }
+    block
+}
+
+/// Serves one command of Explorer and returns what was selected.
+pub fn receive(name: str) -> Vec<str> needs { Win, Com } {
+    let .Some(n) = number_of(name) else { return [] }
+    if Win.com_start(0, 2) < 0 { return [] }
+    let block = make_server()
+    let class = guid(class_of(n))
+    let cookie: u32 = 0
+    if Win.offer_class(class[0..16], block + FACTORY, 4, 0, mut cookie) < 0 { return [] }
+    // Whoever started this and never calls must not leave a program behind.
+    let timer = Win.set_timer(0, 0, 60_000, 0)
+    let message = Win.take(0x40, 64)
+    while Win.next_message(message, 0, 0, 0) > 0 {
+        if peek64(message + 8) & 0xffff_ffff == 0x113 && peek64(message + 16) == timer { break }
+        let _ = Win.translate(message)
+        let _ = Win.dispatch(message)
+    }
+    let _ = Win.kill_timer(0, timer)
+    let _ = Win.withdraw_class(cookie)
+    let stream = peek64(block + ITEMS)
+    if peek64(block + RUN) == 0 || stream == 0 { return [] }
+    let id = guid(LIST)
+    let items: u64 = 0
+    if Win.unpack_object(stream, id[0..16], mut items) < 0 || items == 0 { return [] }
+    let paths = array_paths(items)
+    com_release(items)
+    paths
+}

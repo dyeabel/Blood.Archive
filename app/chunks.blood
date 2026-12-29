@@ -1,0 +1,202 @@
+/// The data of cabinets and WIM files: blocks that are packed one by one.
+namespace arc
+
+/// A row of blocks in one cabinet.
+pub struct CabRun { pub parts: Vec<(u64, u64)>, pub count: u64, pub reserved: u64 }
+
+/// Files of a cabinet that are packed together. They may go on in the next cabinet.
+pub struct CabFolder { pub method: u64, pub runs: Vec<CabRun> }
+
+/// The content of files in a WIM. Equal files share it.
+pub struct Blob { pub at: u64, pub packed: u64, pub size: u64, pub flags: u64, pub hash: [u8; 20] }
+
+pub struct WimIndex { pub method: u64, pub chunk: u64, pub blobs: Vec<Blob> }
+
+@derive(Copy, Eq)
+priv enum ChunkKind { None, Cabinet, Wim }
+
+pub struct Chunks {
+    kind: ChunkKind = .None
+    method: u64 = 0
+    runs: Vec<CabRun>
+    run: u64 = 0
+    block: u64 = 0
+    open: bool = false
+    input: Input
+    lzx: Lzx
+    inflate: Inflate
+    window: Window
+    /// WIM: where each chunk starts, and where the last one ends; empty for stored data.
+    table: Vec<u64>
+    at: u64 = 0
+    size: u64 = 0
+    chunk: u64 = 0
+    next: u64 = 0
+    hash: [u8; 20]
+    sum: std.crypto.Sha1
+    data: std.bytes.Bytes
+}
+
+pub fn Chunks.new() -> Chunks {
+    Chunks {
+        runs: [], input: Input.new(), lzx: Lzx.new(), inflate: Inflate.new(), window: Window.new(), table: [], hash: [0; 20], sum: std.crypto.Sha1.new(),
+        data: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Chunks.stop(mut c: Chunks) { c.kind = .None }
+pub fn Chunks.active(c: Chunks) -> bool { !(c.kind is .None) }
+
+pub fn Chunks.open_folder(mut c: Chunks, f: CabFolder) fails { Failed } {
+    c.method = f.method & 15
+    if c.method == 2 { fail bad("the packing method Quantum is not supported") }
+    if c.method > 3 { fail bad("the cabinet has an unknown packing method") }
+    c.kind = .Cabinet
+    c.runs = f.runs.clone()
+    c.run = 0
+    c.block = 0
+    c.open = false
+    if c.method == 1 { c.window.start(32_768) }
+    if c.method == 3 { c.lzx.start((f.method >> 8) & 31, true)? }
+}
+
+/// WIM methods: 0 stored, 1 XPRESS, 2 LZX.
+pub fn Chunks.open_blob(mut c: Chunks, d: Disk, w: WimIndex, b: Blob) needs { Watch, std.sys.Fs } fails { Failed } {
+    c.kind = .Wim
+    c.method = w.method
+    c.at = b.at
+    c.size = b.size
+    c.chunk = w.chunk
+    c.next = 0
+    c.hash = b.hash
+    c.sum = std.crypto.Sha1.new()
+    c.table.clear()
+    if b.flags & 4 == 0 || b.size == 0 { return }
+    let chunks = (b.size - 1) / w.chunk + 1
+    let wide: u64 = if b.size > 0xffff_ffff { 8 } else { 4 }
+    let len = product(chunks - 1, wide)?
+    if len > b.packed { fail damaged() }
+    let raw = read_place(d, b.at, len)?
+    c.table.push(len)
+    for i in 0..chunks - 1 { c.table.push(plus(if wide == 8 { u64_at(raw, 8 * i) } else { u32_at(raw, 4 * i) }, len)?) }
+    c.table.push(b.packed)
+    for i in 0..chunks { if c.table[i] > c.table[i + 1] { fail damaged() } }
+}
+
+/// Appends the next block to `out`; nothing at the end.
+pub fn Chunks.more(mut c: Chunks, d: Disk, mut out: std.bytes.Bytes) needs { Watch, std.sys.Fs } fails { Failed } {
+    if c.kind is .Cabinet { return c.cabinet(d, mut out)? }
+    let done = product(c.next, c.chunk)?
+    if done >= c.size { return }
+    let size = std.num.min(c.size - done, c.chunk)
+    let from = out.len()
+    if c.table.is_empty() {
+        let at = plus(c.at, done)?
+        if at > d.size() || size > d.size() - at || d.read(at, size, mut out)? < size { fail ends_early() }
+    } else {
+        let len = c.table[c.next + 1] - c.table[c.next]
+        if len > size { fail damaged() }
+        c.data.clear()
+        d.exact(plus(c.at, c.table[c.next])?, len, mut c.data)?
+        // A chunk that does not get smaller is stored.
+        if len == size {
+            out.push_bytes(c.data)
+        } else if c.method == 1 {
+            xpress(c.data.view_of(), size, mut out)?
+        } else if c.method == 2 {
+            let bits: u64 = 15
+            while 1u64 << bits < c.chunk { bits += 1 }
+            c.lzx.start(bits, false)?
+            c.lzx.unpack(c.data.view_of(), size, mut out)?
+        } else {
+            fail damaged()
+        }
+    }
+    c.sum.update(out.view_range(from, out.len()))
+    c.next += 1
+}
+
+pub fn Chunks.finish(c: Chunks) fails { Failed } {
+    if !(c.kind is .Wim) || c.next * c.chunk < c.size { return }
+    let s = c.sum.clone()
+    if s.finish() != c.hash { fail bad_sum() }
+}
+
+priv fn Chunks.cabinet(mut c: Chunks, d: Disk, mut out: std.bytes.Bytes) needs { Watch, std.sys.Fs } fails { Failed } {
+    c.data.clear()
+    let size: u64 = 0
+    while true {
+        if c.run == c.runs.len() {
+            if c.data.is_empty() { return }
+            fail ends_early()
+        }
+        if c.block == c.runs[c.run].count {
+            c.run += 1
+            c.block = 0
+            c.open = false
+            continue
+        }
+        if !c.open {
+            c.input.start(Feed { parts: c.runs[c.run].parts.clone() }, 66_000)
+            c.open = true
+        }
+        let head = 8 + c.runs[c.run].reserved
+        c.input.want(d, head)?
+        if c.input.at + head > c.input.real { fail ends_early() }
+        let sum = u32_at(c.input.buf.view_of(), c.input.at)
+        let len = u16_at(c.input.buf.view_of(), c.input.at + 4)
+        size = u16_at(c.input.buf.view_of(), c.input.at + 6)
+        let sizes = u32_at(c.input.buf.view_of(), c.input.at + 4)
+        c.input.at += head
+        c.input.want(d, len)?
+        if c.input.at + len > c.input.real { fail ends_early() }
+        let data = c.input.buf.view_range(c.input.at, c.input.at + len)
+        if sum != 0 && head == 8 && sum != cab_sum(data) ^ sizes { fail bad_sum() }
+        c.data.push_bytes(data)
+        c.input.at += len
+        c.block += 1
+        // A block without a size goes on in the next cabinet.
+        if size != 0 || c.run + 1 == c.runs.len() { break }
+    }
+    if size > 32_768 { fail damaged() }
+    match c.method {
+        0 => {
+            if c.data.len() != size { fail damaged() }
+            out.push_bytes(c.data)
+        },
+        1 => c.mszip(d, size, mut out)?,
+        _ => c.lzx.unpack(c.data.view_of(), size, mut out)?,
+    }
+}
+
+/// Every block is a Deflate stream of its own, but refers to the data before it.
+priv fn Chunks.mszip(mut c: Chunks, d: Disk, size: u64, mut out: std.bytes.Bytes) needs { Watch, std.sys.Fs } fails { Failed } {
+    if c.data.len() < 2 || c.data.byte(0) != 'C' || c.data.byte(1) != 'K' { fail damaged() }
+    c.data.consume(2)
+    let input = Input.new()
+    input.load(c.data)
+    c.inflate.start(false)
+    let from = out.len()
+    while true {
+        if c.window.pos >= c.window.limit || c.window.limit == 0 { c.window.make_room(65_536) }
+        let start = c.window.pos
+        let need = c.inflate.run(mut c.window, mut input)?
+        out.push_bytes(c.window.buf.view_of()[start..c.window.pos])
+        if out.len() - from > size { fail damaged() }
+        match need {
+            .Nothing => break,
+            .Input => input.fill(d)?,
+            .Room => (),
+        }
+    }
+    if out.len() - from != size { fail damaged() }
+}
+
+priv fn cab_sum(b: [u8]) -> u64 {
+    let sum: u64 = 0
+    let n = b.len() / 4
+    for i in 0..n { sum ^= u32_at(b, 4 * i) }
+    let rest: u64 = 0
+    for i in 4 * n..b.len() { rest = rest << 8 | b[i].to_u64() }
+    sum ^ rest
+}

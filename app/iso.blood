@@ -1,0 +1,194 @@
+/// ISO 9660 with the Joliet and Rock Ridge extensions.
+namespace arc
+
+pub const SECTOR: u64 = 2048
+
+@derive(Copy, Eq)
+priv enum IsoNames {
+    Plain
+    Joliet
+    /// With the number of bytes to skip in each system use area.
+    RockRidge { skip: u64 }
+}
+
+priv struct IsoVolume { block: u64, root: u64, root_len: u64, names: IsoNames }
+
+/// What Rock Ridge says about an entry.
+priv struct IsoExtra {
+    name: Vec<u8>
+    named: bool = false
+    link: bool = false
+    modified: Option<std.time.Timestamp> = .None
+    /// The entry stands for a folder that was moved here from a deeper level.
+    child: Option<u64> = .None
+    /// The folder was moved away, and is shown where it belongs.
+    relocated: bool = false
+}
+
+pub fn read_iso(d: Disk, mut x: Index) needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    let volume: Option<IsoVolume> = .None
+    let joliet: Option<IsoVolume> = .None
+    for sector in 16u64..80 {
+        let b = read_place(d, sector * SECTOR, SECTOR) catch { _ => break }
+        if !is_iso_mark(b) || b[0] == 255 { break }
+        let v = IsoVolume { block: std.num.max(u16_at(b, 128), 512), root: u32_at(b, 158), root_len: u32_at(b, 166), names: .Plain }
+        if b[0] == 1 && volume is .None {
+            volume = .Some(v)
+        } else if b[0] == 2 && b[88] == '%' && b[89] == '/' && (b[90] == '@' || b[90] == 'C' || b[90] == 'E') {
+            v.names = .Joliet
+            joliet = .Some(v)
+        }
+    }
+    let .Some(v) = volume else { fail bad("no volume was found in the image") }
+    let use = IsoVolume { block: v.block, root: v.root, root_len: v.root_len, names: .Plain }
+    if rock_ridge(d, use)? is .Some(skip) {
+        use.names = .RockRidge { skip }
+    } else if joliet is .Some(j) {
+        use = IsoVolume { block: j.block, root: j.root, root_len: j.root_len, names: .Joliet }
+    }
+    let seen: Set<u64> = Set.new<u64>()
+    iso_walk(d, mut x, use, use.root, use.root_len, "", 0, mut seen)?
+}
+
+pub fn is_iso_mark(b: [u8]) -> bool { b[1] == 'C' && b[2] == 'D' && b[3] == '0' && b[4] == '0' && b[5] == '1' }
+
+priv fn iso_walk(d: Disk, mut x: Index, v: IsoVolume, start: u64, len: u64, dir: str, depth: u64, mut seen: Set<u64>) needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    if len > MOST_FOLDER || depth > MOST_DEPTH { fail bad("a folder is too large") }
+    // An empty folder may share its place with others; one that leads back to itself must not be read again.
+    if !seen.insert(start) { return }
+    let data = read_place(d, start * v.block, len)?
+    let at: u64 = 0
+    // A file over 4 GB goes on in further records with the same name.
+    let continues = false
+    while at < data.len() {
+        let size = data[at].to_u64()
+        if size == 0 {
+            // Records do not cross sectors.
+            at = (at / SECTOR + 1) * SECTOR
+            continue
+        }
+        let r = cut(data, at, size)?
+        at += size
+        let name_len = n8(r, 32)?
+        let raw = cut(r, 33, name_len)?
+        if name_len == 1 && raw[0] < 2 { continue }
+        let extent = u32_at(r, 2)
+        let long = u32_at(r, 10)
+        let folder = r[25] & 2 != 0
+        let more = r[25] & 0x80 != 0
+        let place = (extent + r[1].to_u64()) * v.block
+        if continues && !folder {
+            let k = x.entries.len() - 1
+            x.entries[k].size += long
+            push_place(mut x.entries[k].parts, place, long)
+            continues = more
+            continue
+        }
+        continues = more && !folder
+        let extra = IsoExtra { name: [] }
+        let name = ""
+        match v.names {
+            .Joliet => { name = utf16_be(raw) },
+            .Plain => { name = std.text.from_utf8_lossy(raw) },
+            .RockRidge { skip } => {
+                let used = 33 + name_len + (1 - name_len % 2) + skip
+                extra = iso_extra(d, v, if used < r.len() { r[used..r.len()] } else { r[0..0] })?
+                name = if extra.named { decode_names([(extra.name.clone(), false)], .Auto)[0].clone() } else { std.text.from_utf8_lossy(raw) }
+            },
+        }
+        if extra.relocated { continue }
+        if !extra.named && !folder {
+            // "NAME.EXT;1", and "NAME.;1" without an extension.
+            let k = name.len()
+            while k > 0 && name.byte(k - 1) >= '0' && name.byte(k - 1) <= '9' { k -= 1 }
+            if k > 0 && name.byte(k - 1) == ';' { name = name[0..k - 1].clone() }
+            if !(v.names is .Joliet) { while name.ends_with(".") { name = name[0..name.len() - 1].clone() } }
+        }
+        let modified = zoned_time(1900 + r[18].to_i64(), r[19].to_u64(), r[20].to_u64(), r[21].to_u64(), r[22].to_u64(), r[23].to_u64(), signed8(r[24].to_u64()) * 15)
+        if !(extra.modified is .None) { modified = extra.modified }
+        let path = joined(dir, name)
+        let into: Option<(u64, u64)> = if folder { .Some((extent, long)) } else { .None }
+        if extra.child is .Some(c) {
+            // Its own first record knows how long the moved folder is.
+            into = .Some((c, u32_at(read_place(d, c * v.block, 34)?, 10)))
+        }
+        let is_folder = into is .Some(_)
+        x.add(Entry { name: path.clone(), folder: is_folder, link: extra.link, size: if is_folder { 0 } else { long }, packed: NONE, modified, parts: if is_folder { [] } else { [(place, long)] } })?
+        if into is .Some((from, n)) { iso_walk(d, mut x, v, from, n, path, depth + 1, mut seen)? }
+    }
+}
+
+priv fn iso_extra(d: Disk, v: IsoVolume, first: [u8]) -> IsoExtra needs { Watch, std.sys.Fs } fails { Failed } {
+    let e = IsoExtra { name: [] }
+    let area: Vec<u8> = []
+    area.push_bytes(first)
+    // The area may go on elsewhere, and there again.
+    for _ in 0..32 {
+        let next: Option<(u64, u64)> = .None
+        let at: u64 = 0
+        while at + 4 <= area.len() {
+            let len = area[at + 2].to_u64()
+            if len < 4 || at + len > area.len() { break }
+            let f = area.view_of()[at..at + len]
+            let kind = (f[0].to_u64() << 8) | f[1].to_u64()
+            if kind == 0x4e4d && len > 5 && f[4] & 6 == 0 {
+                e.named = true
+                e.name.push_bytes(f[5..len])
+                if e.name.len() > 1024 { fail bad("a name is too long") }
+            } else if kind == 0x5058 && len >= 8 {
+                e.link = u32_at(f, 4) & 0xf000 == 0xa000
+            } else if kind == 0x534c {
+                e.link = true
+            } else if kind == 0x5446 && len > 5 {
+                e.modified = iso_time(f)
+            } else if kind == 0x434c && len >= 8 {
+                e.child = .Some(u32_at(f, 4))
+            } else if kind == 0x5245 {
+                e.relocated = true
+            } else if kind == 0x4345 && len >= 28 {
+                next = .Some((u32_at(f, 4) * v.block + u32_at(f, 12), u32_at(f, 20)))
+            } else if kind == 0x5354 {
+                break
+            }
+            at += len
+        }
+        if next is .Some((place, len)) && len <= 65_536 { area = read_place(d, place, len)? } else { break }
+    }
+    e
+}
+
+/// The time of the last change out of a TF field.
+priv fn iso_time(f: [u8]) -> Option<std.time.Timestamp> {
+    let flags = f[4].to_u64()
+    if flags & 2 == 0 { return .None }
+    let long = flags & 0x80 != 0
+    // The creation time comes first.
+    let at = 5 + (flags & 1) * (if long { 17u64 } else { 7 })
+    if at + (if long { 17u64 } else { 7 }) > f.len() { return .None }
+    if !long { return zoned_time(1900 + f[at].to_i64(), f[at + 1].to_u64(), f[at + 2].to_u64(), f[at + 3].to_u64(), f[at + 4].to_u64(), f[at + 5].to_u64(), signed8(f[at + 6].to_u64()) * 15) }
+    let n: [u64; 7] = [0; 7]
+    for i in 0..14 {
+        if f[at + i] < '0' || f[at + i] > '9' { return .None }
+        n[i / 2] = n[i / 2] * 10 + (f[at + i] - '0').to_u64()
+    }
+    zoned_time((n[0] * 100 + n[1]).to_i64(), n[2], n[3], n[4], n[5], n[6], signed8(f[at + 16].to_u64()) * 15)
+}
+
+/// Whether the volume has Rock Ridge names, and how many bytes to skip before them.
+priv fn rock_ridge(d: Disk, v: IsoVolume) -> Option<u64> needs { Watch, std.sys.Fs } fails { Failed } {
+    let b = read_place(d, v.root * v.block, SECTOR)?
+    // The first record is the folder itself; its name is one byte long.
+    let first = b[0].to_u64()
+    let skip: Option<u64> = .None
+    // "SP" comes first, except on CD-ROM XA discs, where 14 other bytes do.
+    for at in [48u64, 34] { if at + 7 <= first && b[at] == 'S' && b[at + 1] == 'P' && b[at + 4] == 0xbe && b[at + 5] == 0xef { skip = .Some(b[at + 6].to_u64()) } }
+    if skip is .None { return .None }
+    // SUSP alone does not mean that there are names.
+    let at: u64 = 0
+    while at < SECTOR && b[at] > 0 {
+        let end = std.num.min(at + b[at].to_u64(), SECTOR)
+        for i in at..end { if i + 1 < end && b[i] == 'N' && b[i + 1] == 'M' { return skip } }
+        at = end
+    }
+    .None
+}

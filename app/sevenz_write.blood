@@ -1,0 +1,465 @@
+/// Writing a 7z. Files of a kind are packed together, which finds what they have in common; the data is cut into
+/// blocks that are packed side by side.
+namespace arc
+
+/// How much is packed together at most. To get its last file, everything before it has to be unpacked.
+priv const SOLID: u64 = 536_870_912
+/// How often the password is hashed, as a power of two. 7-Zip does the same.
+priv const KEY_POWER: u64 = 19
+
+priv struct Chunk7 { item: u64, span: Span }
+
+/// Either files to read, or data that is here already.
+priv struct Job7 { parts: Vec<Chunk7>, size: u64, data: Option<std.bytes.Bytes> = .None }
+
+priv struct Done7 { data: Vec<u8>, sums: Vec<u32>, problem: str }
+
+/// Files that share one stream.
+priv struct Group { items: Vec<u64>, size: u64 }
+
+/// A block as the directory describes it.
+priv struct Block7 { coders: Vec<u8>, packed: Vec<u64>, sizes: Vec<u64>, files: Vec<File7> }
+
+pub struct File7 {
+    pub name: str
+    pub size: u64
+    pub crc: Option<u32> = .None
+    pub folder: bool = false
+    pub modified: Option<std.time.Timestamp> = .None
+    pub attributes: Option<u32> = .None
+}
+
+pub struct SevenOut {
+    at: u64 = 32
+    blocks: Vec<Block7>
+    /// Folders and empty files.
+    others: Vec<File7>
+    key: Option<[u8; 32]> = .None
+    /// The encryption of the current stream, and what did not fill its last block yet.
+    crypt: Option<Crypt> = .None
+    tail: Vec<u8>
+}
+
+pub fn SevenOut.new(o: PackOptions) -> SevenOut {
+    let z = SevenOut { blocks: [], others: [], tail: [] }
+    if o.password is .Some(word) { z.key = .Some(sevenz_key(word, [], KEY_POWER)) }
+    z
+}
+
+priv fn pack_job(j: Job7, dict: u64, level: Level) -> Done7 needs { Watch, std.sys.Fs } {
+    try {
+        if j.data is .Some(b) { return Done7 { data: lzma2(b.view_of(), dict, level)?, sums: [], problem: "" } }
+        let data = std.bytes.Bytes.with_capacity(j.size)
+        let sums: Vec<u32> = []
+        for p in j.parts {
+            let from = data.len()
+            read_span(p.span, mut data, true)?
+            sums.push(std.hash.crc32(data.view_range(from, data.len())))
+        }
+        Done7 { data: lzma2(data.view_of(), dict, level)?, sums, problem: "" }
+    } catch { e => Done7 { data: [], sums: [], problem: e.message.clone() } }
+}
+
+/// The extension and the name, so that files of a kind come together.
+priv fn sort_key(item: Item) -> str {
+    let lower = std.text.lower(item.name)
+    let name = lower.split("/")
+    let last = name[name.len() - 1].clone()
+    let ends = last.split(".")
+    if ends.len() < 2 { "/$last" } else { "${ends[ends.len() - 1]}/$last" }
+}
+
+priv fn groups_of(items: Vec<Item>, solid: bool) -> Vec<Group> {
+    let order: Vec<(str, u64)> = []
+    for i in 0..items.len() { if !items[i].folder && items[i].size > 0 { order.push((sort_key(items[i]), i)) } }
+    order.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<Group> = []
+    for (_, i) in order {
+        let size = items[i].size
+        let k = out.len()
+        if solid && k > 0 && out[k - 1].size + size <= SOLID {
+            out[k - 1].items.push(i)
+            out[k - 1].size += size
+        } else {
+            out.push(Group { items: [i], size })
+        }
+    }
+    out
+}
+
+/// Starts a block of `size` bytes that is packed with LZMA2 and perhaps encrypted.
+priv fn SevenOut.begin(mut z: SevenOut, size: u64, dict: u64) needs { std.sys.Random } fails { Failed } {
+    let bits: u64 = 0
+    while 1u64 << bits < dict { bits += 1 }
+    let coders: Vec<u8> = []
+    z.crypt = .None
+    z.tail.clear()
+    let sizes: Vec<u64> = [size]
+    if z.key is .Some(key) {
+        let iv = random_bytes(16)?
+        z.crypt = .Some(Crypt.cbc(key, iv))
+        coders.push_bytes([2, 0x21, 0x21, 1, (2 * (bits - 12)).to_u8(), 0x24, 0x06, 0xf1, 0x07, 0x01, 18, (0x40 | KEY_POWER).to_u8(), 0x0f])
+        coders.push_bytes(iv)
+        // LZMA2 reads what the decryption gives.
+        coders.push_bytes([0, 1])
+        sizes.push(0)
+    } else {
+        // One coder, whose number has one byte and which has one byte of properties.
+        coders.push_bytes([1, 0x21, 0x21, 1, (2 * (bits - 12)).to_u8()])
+    }
+    z.blocks.push(Block7 { coders, packed: [0], sizes, files: [] })
+}
+
+/// Writes packed data of the current block.
+priv fn SevenOut.put(mut z: SevenOut, out: NewFile, data: [u8]) needs { Watch, std.sys.Fs } fails { Failed } {
+    let k = z.blocks.len() - 1
+    let c = std.mem.replace(mut z.crypt, Option.None)
+    if c is .Some(x) {
+        let y = move x
+        z.blocks[k].sizes[1] += data.len()
+        z.tail.push_bytes(data)
+        let whole = z.tail.len() & ~15u64
+        let all = z.tail.view_of_mut()
+        y.apply(mut all[0..whole])
+        out.write(z.at, z.tail.view_of()[0..whole])?
+        let rest: Vec<u8> = []
+        rest.push_bytes(z.tail.view_of()[whole..z.tail.len()])
+        z.tail = rest
+        z.crypt = .Some(y)
+        z.blocks[k].packed[0] += whole
+        z.at += whole
+        return
+    }
+    out.write(z.at, data)?
+    z.blocks[k].packed[0] += data.len()
+    z.at += data.len()
+}
+
+/// The mark that ends LZMA2, and the zeros that fill the last block of the encryption.
+priv fn SevenOut.end(mut z: SevenOut, out: NewFile) needs { Watch, std.sys.Fs } fails { Failed } {
+    z.put(out, [0])?
+    if z.tail.is_empty() { return }
+    let k = z.blocks.len() - 1
+    let real = z.blocks[k].sizes[1]
+    let fill: Vec<u8> = Vec.filled(16 - z.tail.len(), 0u8)
+    z.put(out, fill)?
+    z.blocks[k].sizes[1] = real
+}
+
+/// Packs files into new blocks.
+pub fn SevenOut.add(mut z: SevenOut, out: NewFile, items: Vec<Item>, o: PackOptions, mut report: Report) needs { Watch, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failed } {
+    let groups = groups_of(items, o.solid)
+    // Where the next job starts: the group, the file in it, the offset in the file.
+    let g: u64 = 0
+    let k: u64 = 0
+    let from: u64 = 0
+    // Many small groups run side by side, so the largest one tells the memory.
+    let dict = o.dict(groups.fold(0u64, { m, x => std.num.max(m, x.size) }))
+    let (most, jobs) = o.lzma_jobs(dict)
+    let open = false
+    let sum: u32 = 0
+    while g < groups.len() {
+        let round: Vec<Job7> = []
+        let owners: Vec<(u64, bool)> = []
+        while g < groups.len() && round.len() < jobs {
+            let job = Job7 { parts: [], size: 0 }
+            let mine = g
+            while job.size < most && k < groups[g].items.len() {
+                let i = groups[g].items[k]
+                let len = std.num.min(items[i].size - from, most - job.size)
+                job.parts.push(Chunk7 { item: i, span: Span { path: items[i].path.clone(), at: from, len } })
+                job.size += len
+                from += len
+                if from == items[i].size {
+                    k += 1
+                    from = 0
+                }
+            }
+            let last = k == groups[g].items.len()
+            if last {
+                g += 1
+                k = 0
+            }
+            owners.push((mine, last))
+            round.push(job)
+        }
+        let results = std.tasks.par_map_dynamic(round, 1, { j => pack_job(j, dict, o.level) })
+        for n in 0..round.len() {
+            let r = results[n]
+            if !r.problem.is_empty() { fail Failed { message: r.problem.clone() } }
+            if !open {
+                z.begin(groups[owners[n].0].size, dict)?
+                open = true
+            }
+            for p in 0..round[n].parts.len() {
+                let part = round[n].parts[p]
+                let item = items[part.item]
+                sum = joined_crc(sum, r.sums[p], part.span.len)
+                if part.span.at + part.span.len == item.size {
+                    let b = z.blocks.len() - 1
+                    z.blocks[b].files.push(File7 { name: item.name.clone(), size: item.size, crc: .Some(sum), modified: .Some(item.modified), attributes: .Some(item.attributes ?? 0x20) })
+                    sum = 0
+                }
+            }
+            z.put(out, r.data)?
+            if owners[n].1 {
+                z.end(out)?
+                open = false
+            }
+        }
+    }
+    for item in items {
+        if item.folder || item.size == 0 {
+            z.others.push(File7 { name: item.name.clone(), size: 0, folder: item.folder, modified: .Some(item.modified), attributes: .Some(item.attributes ?? if item.folder { 0x10 } else { 0x20 }) })
+        }
+        if item.folder { continue }
+        report.files += 1
+        report.bytes += item.size
+    }
+}
+
+pub fn SevenOut.add_other(mut z: SevenOut, f: File7) { z.others.push(File7 { name: f.name.clone(), size: 0, folder: f.folder, modified: f.modified, attributes: f.attributes }) }
+
+/// Copies a whole block of another archive as it is packed there.
+pub fn SevenOut.keep(mut z: SevenOut, out: NewFile, d: Disk, x: Index, block: u64, files: Vec<File7>) needs { Watch, std.sys.Fs } fails { Failed } {
+    let b = x.blocks[block]
+    let k = Block7 { coders: b.describe(), packed: [], sizes: b.sizes.clone(), files: [] }
+    for f in files { k.files.push(File7 { name: f.name.clone(), size: f.size, crc: f.crc, modified: f.modified, attributes: f.attributes }) }
+    let chunk = std.bytes.Bytes.new()
+    for n in 0..b.packed.len() {
+        let (at, len) = x.streams[b.first + n]
+        k.packed.push(len)
+        let done: u64 = 0
+        while done < len {
+            chunk.clear()
+            let want = std.num.min(len - done, CHUNK)
+            if d.read(at + done, want, mut chunk)? < want { fail ends_early() }
+            out.write(z.at, chunk)?
+            z.at += want
+            done += want
+        }
+    }
+    z.blocks.push(k)
+}
+
+/// Unpacks some files of a block of another archive and packs them again: the others are left out.
+pub fn SevenOut.repack(mut z: SevenOut, out: NewFile, d: Disk, x: Index, ids: Vec<u64>, files: Vec<File7>, o: PackOptions) needs { Watch, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failed } {
+    let size: u64 = 0
+    for f in files { size += f.size }
+    let dict = o.dict(size)
+    let (most, jobs) = o.lzma_jobs(dict)
+    z.begin(size, dict)?
+    let r = Reader.new()
+    let round: Vec<Job7> = []
+    let data = std.bytes.Bytes.new()
+    for k in 0..ids.len() {
+        r.open(x, d, ids[k]) catch { f => fail of_entry(x.entries[ids[k]], f) }
+        let crc: u32 = 0
+        while r.left > 0 {
+            r.next(d) catch { f => fail of_entry(x.entries[ids[k]], f) }
+            let n = std.num.min(r.piece().len(), most - data.len())
+            let piece = r.piece()[0..n]
+            crc = std.hash.crc32_from(crc, piece)
+            data.push_bytes(piece)
+            r.used(n)
+            if data.len() == most {
+                round.push(Job7 { parts: [], size: most, data: .Some(std.mem.replace(mut data, std.bytes.Bytes.new())) })
+                if round.len() == jobs { z.pack_round(out, mut round, dict, o.level)? }
+            }
+        }
+        if files[k].crc is .Some(want) && want != crc { fail of_entry(x.entries[ids[k]], bad_sum()) }
+        let b = z.blocks.len() - 1
+        z.blocks[b].files.push(File7 { name: files[k].name.clone(), size: files[k].size, crc: .Some(crc), modified: files[k].modified, attributes: files[k].attributes })
+    }
+    if data.len() > 0 { round.push(Job7 { parts: [], size: data.len(), data: .Some(move data) }) }
+    z.pack_round(out, mut round, dict, o.level)?
+    z.end(out)?
+}
+
+priv fn SevenOut.pack_round(mut z: SevenOut, out: NewFile, mut round: Vec<Job7>, dict: u64, level: Level) needs { Watch, std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    for r in std.tasks.par_map_dynamic(round, 1, { j => pack_job(j, dict, level) }) {
+        if !r.problem.is_empty() { fail Failed { message: r.problem.clone() } }
+        z.put(out, r.data)?
+    }
+    round.clear()
+}
+
+/// Writes the directory and the start of the file. `hidden` encrypts the names as well.
+pub fn SevenOut.close(mut z: SevenOut, out: NewFile, hidden: bool) needs { Watch, std.sys.Fs, std.sys.Random } fails { Failed } {
+    let plain = z.directory()
+    let blocks = std.mem.take(mut z.blocks)
+    let from = z.at
+    let key = z.key
+    if !hidden { z.key = .None }
+    let dict: u64 = 65_536
+    while dict < plain.len() { dict *= 2 }
+    z.begin(plain.len(), dict)?
+    z.put(out, lzma2(plain, dict, .Normal)?)?
+    z.end(out)?
+    z.key = key
+    // The directory is packed as well; this describes it.
+    let head: Vec<u8> = [0x17]
+    push_streams(mut head, from - 32, z.blocks)
+    head.push_bytes([10, 1])
+    head.push_u32_le(std.hash.crc32(plain))
+    head.push_bytes([0, 0])
+    z.blocks = blocks
+    out.write(z.at, head)?
+    let start: Vec<u8> = []
+    start.push_u64_le(z.at - 32)
+    start.push_u64_le(head.len())
+    start.push_u32_le(std.hash.crc32(head))
+    let first: Vec<u8> = ['7', 'z', 0xbc, 0xaf, 0x27, 0x1c, 0, 4]
+    first.push_u32_le(std.hash.crc32(start))
+    first.push_bytes(start)
+    out.write(0, first)?
+}
+
+/// The coders of a block and how they are connected, as the directory writes them.
+pub fn Block.describe(b: Block) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_number(mut out, b.coders.len())
+    let inputs: u64 = 0
+    for c in b.coders {
+        let bytes: u64 = 1
+        while bytes < 8 && c.id >> (8 * bytes) != 0 { bytes += 1 }
+        out.push_byte((bytes | (if c.inputs != 1 { 0x10 } else { 0 }) | (if c.props.is_empty() { 0 } else { 0x20 })).to_u8())
+        for i in 0..bytes { out.push_byte((c.id >> (8 * (bytes - 1 - i))).to_u8()) }
+        if c.inputs != 1 {
+            push_number(mut out, c.inputs)
+            push_number(mut out, 1)
+        }
+        if !c.props.is_empty() {
+            push_number(mut out, c.props.len())
+            out.push_bytes(c.props)
+        }
+        inputs += c.inputs
+    }
+    for p in b.binds {
+        push_number(mut out, p.0)
+        push_number(mut out, p.1)
+    }
+    if b.packed.len() > 1 { for p in b.packed { push_number(mut out, p) } }
+    out
+}
+
+/// The first byte tells how many more there are.
+priv fn push_number(mut out: Vec<u8>, v: u64) {
+    let more: u64 = 0
+    while more < 8 && v >> (7 * (more + 1)) != 0 { more += 1 }
+    if more == 8 {
+        out.push_byte(0xff)
+    } else {
+        out.push_byte(((0xff00u64 >> more) & 0xff | v >> (8 * more)).to_u8())
+    }
+    for i in 0..more { out.push_byte((v >> (8 * i)).to_u8()) }
+}
+
+/// Where the packed streams are, how each block was made, and its sizes.
+priv fn push_streams(mut out: Vec<u8>, at: u64, blocks: Vec<Block7>) {
+    out.push_byte(6)
+    push_number(mut out, at)
+    let count: u64 = 0
+    for b in blocks { count += b.packed.len() }
+    push_number(mut out, count)
+    out.push_byte(9)
+    for b in blocks { for n in b.packed { push_number(mut out, n) } }
+    out.push_bytes([0, 7, 11])
+    push_number(mut out, blocks.len())
+    out.push_byte(0)
+    for b in blocks { out.push_bytes(b.coders) }
+    out.push_byte(12)
+    for b in blocks { for n in b.sizes { push_number(mut out, n) } }
+}
+
+priv fn push_flags(mut out: Vec<u8>, flags: Vec<bool>) {
+    let byte: u8 = 0
+    for i in 0..flags.len() {
+        if flags[i] { byte |= (0x80u64 >> (i & 7)).to_u8() }
+        if i & 7 == 7 || i + 1 == flags.len() {
+            out.push_byte(byte)
+            byte = 0
+        }
+    }
+}
+
+priv fn push_property(mut out: Vec<u8>, id: u8, data: Vec<u8>) {
+    out.push_byte(id)
+    push_number(mut out, data.len())
+    out.push_bytes(data)
+}
+
+/// Flags that are left out when all are set.
+priv fn push_known(mut out: Vec<u8>, known: Vec<bool>) {
+    if known.all({ k => k }) {
+        out.push_byte(1)
+    } else {
+        out.push_byte(0)
+        push_flags(mut out, known)
+    }
+}
+
+priv fn SevenOut.directory(z: SevenOut) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    if !z.blocks.is_empty() {
+        out.push_byte(4)
+        push_streams(mut out, 0, z.blocks)
+        out.push_bytes([0, 8, 13])
+        for b in z.blocks { push_number(mut out, b.files.len()) }
+        out.push_byte(9)
+        for b in z.blocks { for k in 1..b.files.len() { push_number(mut out, b.files[k - 1].size) } }
+        out.push_byte(10)
+        let known: Vec<bool> = []
+        for b in z.blocks { for f in b.files { known.push(f.crc is .Some(_)) } }
+        push_known(mut out, known)
+        for b in z.blocks { for f in b.files { if f.crc is .Some(v) { out.push_u32_le(v) } } }
+        out.push_bytes([0, 0])
+    }
+    // The files with data come in the order of the data, then the rest.
+    let names: Vec<u8> = [0]
+    let times: Vec<u8> = []
+    let kinds: Vec<u8> = []
+    let timed: Vec<bool> = []
+    let kinded: Vec<bool> = []
+    let full: u64 = 0
+    for b in z.blocks {
+        for f in b.files {
+            f.describe(mut names, mut times, mut kinds, mut timed, mut kinded)
+            full += 1
+        }
+    }
+    for f in z.others { f.describe(mut names, mut times, mut kinds, mut timed, mut kinded) }
+    let count = full + z.others.len()
+    out.push_byte(5)
+    push_number(mut out, count)
+    if full < count {
+        let empty: Vec<u8> = []
+        push_flags(mut empty, Vec.from_fn(count, { i => i >= full }))
+        push_property(mut out, 14, empty)
+        let files: Vec<u8> = []
+        push_flags(mut files, z.others.map({ f => !f.folder }))
+        push_property(mut out, 15, files)
+    }
+    push_property(mut out, 17, names)
+    let t: Vec<u8> = []
+    push_known(mut t, timed)
+    t.push_byte(0)
+    t.push_bytes(times)
+    push_property(mut out, 20, t)
+    let k: Vec<u8> = []
+    push_known(mut k, kinded)
+    k.push_byte(0)
+    k.push_bytes(kinds)
+    push_property(mut out, 21, k)
+    out.push_bytes([0, 0])
+    out
+}
+
+priv fn File7.describe(f: File7, mut names: Vec<u8>, mut times: Vec<u8>, mut kinds: Vec<u8>, mut timed: Vec<bool>, mut kinded: Vec<bool>) {
+    push_utf16(mut names, f.name)
+    names.push_u16_le(0)
+    timed.push(f.modified is .Some(_))
+    if f.modified is .Some(t) { times.push_u64_le(to_filetime(t)) }
+    kinded.push(f.attributes is .Some(_))
+    if f.attributes is .Some(a) { kinds.push_u32_le(a) }
+}

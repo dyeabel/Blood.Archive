@@ -1,0 +1,357 @@
+/// Changes to an existing archive. A complete new one is written next to it, checked, and only then put in its place,
+/// so a failure or a cancel leaves the old one as it was.
+namespace arc
+
+@derive(Copy, Eq, Show)
+pub enum AddMode {
+    /// Fail when something would be replaced.
+    Fail
+    Replace
+    /// Add new files, and replace those that have changed on the disk.
+    Update
+    /// Only replace those that have changed.
+    Freshen
+    /// Like `Update`; also remove what is no longer in the added folders on the disk.
+    Sync
+}
+
+pub enum Edit {
+    /// Adds files and folders into `folder`, "" for the top.
+    Add { inputs: Vec<str>, folder: str, mode: AddMode }
+    /// Removes entries, folders with everything in them.
+    Delete { names: Vec<str> }
+    /// Renames or moves one file or folder.
+    Rename { from: str, to: str }
+    /// Gives a file the content of another one; it keeps its name and its attributes.
+    Replace { name: str, input: str }
+}
+
+/// What happens to each entry, and what is new.
+priv struct Plan {
+    /// `.None` keeps the name, an empty one leaves the entry out.
+    names: Vec<Option<str>>
+    added: Vec<Item>
+    /// How many entries or files a person would count.
+    count: u64 = 0
+}
+
+pub fn Format.can_change(f: Format) -> bool { f is .Zip | .SevenZip | .Tar | .TarGz | .TarZst | .TarXz | .TarBz2 }
+
+pub fn edit(archive: str, e: Edit, open: OpenOptions, o: PackOptions) -> Report needs { Host, Watch, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Failed } {
+    let a = Archive.open(archive, open)?
+    defer Archive.close(move a)
+    if !a.index.format.can_change() { fail Failed { message: "this kind of archive cannot be changed" } }
+    if a.disk.parts.len() > 1 { fail Failed { message: "an archive split into parts cannot be changed" } }
+    let report = Report {}
+    let x = a.index
+    let p = plan(archive, e, x, mut report)?
+    if p.added.is_empty() && p.names.all({ n => n is .None }) { return report }
+    let locked = x.hidden || x.entries.any({ n => !(n.lock is .None) })
+    let pack = PackOptions { level: o.level, password: if locked { x.password.clone() } else { .None }, threads: o.threads, dictionary: o.dictionary, solid: o.solid }
+    if locked && pack.password is .None && !p.added.is_empty() { fail password_needed() }
+    if locked && !p.added.is_empty() && !x.hidden { check_password(x, a.disk)? }
+    let out = NewFile.create(archive)?
+    let failed: Option<Failed> = try {
+        match x.format {
+            .Zip => change_zip(out, a.disk, x, p, pack, mut report)?,
+            .SevenZip => change_7z(out, a.disk, x, p, pack, mut report)?,
+            _ => change_tar(out, a.disk, x, p, pack)?,
+        }
+        verify_change(out.temps(), x, p, open)?
+        write_zone(out.temps()[0], read_zone(archive))
+        .None
+    } catch { f => .Some(f) }
+    if failed is .Some(f) {
+        NewFile.abort(move out)
+        fail Failed { message: f.message.clone() }
+    }
+    NewFile.commit(move out)?
+    report.files = p.count
+    report.bytes = 0
+    for i in p.added { report.bytes += i.size }
+    report
+}
+
+/// New files must not get another password than the old ones: unpacks the entry that is the quickest to reach.
+priv fn check_password(x: Index, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    let best = NONE
+    let cost: u64 = 0
+    for i in 0..x.entries.len() {
+        let e = x.entries[i]
+        if e.lock is .None || e.folder { continue }
+        let c = if e.stream == NONE { e.packed } else { e.offset + e.size }
+        if best == NONE || c < cost { best = i; cost = c }
+    }
+    if best == NONE { return }
+    let r = Reader.new()
+    let _ = test_one(mut r, x, d, best) catch { f => fail of_entry(x.entries[best], f) }
+}
+
+// The plan.
+
+/// Every path in the archive, with the folders that are only a part of longer paths; `true` marks a folder.
+priv fn occupied(x: Index, without: Vec<Option<str>>) -> Map<str, bool> {
+    let all: Map<str, bool> = Map.new()
+    for i in 0..x.entries.len() {
+        if i < without.len() && without[i] is .Some(_) { continue }
+        let path = std.text.lower(plain_name(x.entries[i].name))
+        for k in 0..path.len() { if path.byte(k) == '/' { let _ = all.insert(path[0..k].clone(), true) } }
+        let folder = x.entries[i].folder || is_folder(all, path) == .Some(true)
+        let _ = all.insert(path, folder)
+    }
+    all
+}
+
+priv fn is_folder(all: Map<str, bool>, path: str) -> Option<bool> { match try all.get(path) { .Ok(v) => .Some(v), .Err(_) => .None } }
+
+/// The folders above `path`, the nearest one last.
+priv fn above(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in 0..path.len() { if path.byte(k) == '/' { out.push(path[0..k].clone()) } }
+    out
+}
+
+priv fn conflict(name: str) -> Failed { Failed { message: "${printable(name)} is a file on one side and a folder on the other" } }
+
+priv fn entry_path(raw: str) -> str fails { Failed } {
+    if raw.is_empty() { return "" }
+    safe_name(raw) catch { why => fail Failed { message: "${printable(raw)}: ${why.reason()}" } }
+}
+
+priv fn plan(archive: str, e: Edit, x: Index, mut report: Report) -> Plan needs { Watch, std.sys.Fs } fails { Failed } {
+    let p = Plan { names: Vec.filled(x.entries.len(), Option<str>.None), added: [] }
+    let there = occupied(x, [])
+    match e {
+        .Add { inputs, folder, mode } => p.add(archive, x, there, inputs, entry_path(folder)?, mode, mut report)?,
+        .Delete { names } => {
+            let selected: Set<str> = Set.new<str>()
+            for n in names {
+                let path = std.text.lower(plain_name(n))
+                if is_folder(there, path) is .None { fail Failed { message: "${printable(n)} is not in the archive" } }
+                let _ = selected.insert(path)
+            }
+            for i in 0..x.entries.len() {
+                if within(selected, plain_name(x.entries[i].name)) {
+                    p.names[i] = .Some("")
+                    p.count += 1
+                }
+            }
+            if p.count == 0 { fail Failed { message: "nothing to delete" } }
+            if p.count == x.entries.len() { fail Failed { message: "this would leave the archive empty; delete the archive file instead" } }
+        },
+        .Rename { from, to } => {
+            let old = plain_name(from)
+            let new = entry_path(to)?
+            if old.is_empty() || new.is_empty() || old == new { fail Failed { message: "enter a new name" } }
+            let one: Set<str> = Set.new<str>()
+            let _ = one.insert(std.text.lower(old))
+            for i in 0..x.entries.len() {
+                let path = plain_name(x.entries[i].name)
+                if !within(one, path) { continue }
+                p.names[i] = .Some("$new${path[old.len()..path.len()]}")
+                p.count += 1
+            }
+            if p.count == 0 { fail Failed { message: "${printable(from)} is not in the archive" } }
+            // Neither the new name nor a folder above it may be taken by a file.
+            let others = occupied(x, p.names)
+            let news: Vec<str> = [new]
+            for n in p.names { if n is .Some(name) { news.push(name.clone()) } }
+            for name in news {
+                let path = std.text.lower(name)
+                if !(is_folder(others, path) is .None) { fail Failed { message: "${printable(name)} exists already" } }
+                for up in above(path) { if is_folder(others, up) == .Some(false) { fail Failed { message: "${printable(up)} exists already" } } }
+            }
+        },
+        .Replace { name, input } => {
+            let path = plain_name(name)
+            let found = false
+            let attributes: Option<u32> = .None
+            for i in 0..x.entries.len() {
+                if x.entries[i].folder || plain_name(x.entries[i].name) != path { continue }
+                p.names[i] = .Some("")
+                attributes = x.entries[i].attributes
+                found = true
+            }
+            if !found { fail Failed { message: "${printable(name)} is not in the archive" } }
+            let items = gather([input.clone()], own_id(archive)?, mut report)?
+            if items.len() != 1 || items[0].folder { fail conflict(name) }
+            p.added.push(Item { path: items[0].path.clone(), name: path, folder: false, size: items[0].size, modified: items[0].modified, attributes })
+            p.count = 1
+        },
+    }
+    p
+}
+
+/// Whether the path or a folder above it is in `set`, which has small letters.
+priv fn within(set: Set<str>, path: str) -> bool {
+    let low = std.text.lower(path)
+    if set.contains(low) { return true }
+    above(low).any({ up => set.contains(up) })
+}
+
+pub fn own_id(archive: str) -> Option<std.sys.FileId> needs { Watch, std.sys.Fs } fails { Failed } {
+    (std.sys.Fs.lstat(archive) catch { e => fail io_failed(e) }).file_id()
+}
+
+priv fn Plan.add(mut p: Plan, archive: str, x: Index, there: Map<str, bool>, inputs: Vec<str>, folder: str, mode: AddMode, mut report: Report) needs { Watch, std.sys.Fs } fails { Failed } {
+    let replaced: Set<str> = Set.new<str>()
+    let stored: Map<str, u64> = Map.new()
+    for i in 0..x.entries.len() { if !x.entries[i].folder { let _ = stored.insert(std.text.lower(plain_name(x.entries[i].name)), i) } }
+    // An exact copy may change a file into a folder, but only below the folders that are copied.
+    let tops: Vec<(str, str)> = []
+    if mode is .Sync {
+        for input in inputs {
+            let full = std.sys.Fs.resolve(input) catch { e => fail io_failed(e) }
+            if !(kind_at(full)? is .Some(.Dir)) { continue }
+            let name = std.path.file_name_in(std.path.host_flavor(), full) catch { NotFound => continue }
+            tops.push((std.text.lower(if folder.is_empty() { name } else { "$folder/$name" }), full))
+        }
+    }
+    for item in gather(inputs, own_id(archive)?, mut report)? {
+        let name = if folder.is_empty() { item.name.clone() } else { "$folder/${item.name}" }
+        let low = std.text.lower(name)
+        for up in above(low) {
+            if is_folder(there, up) == .Some(false) {
+                if !below(tops, up) { fail conflict(up) }
+                let _ = replaced.insert(up.clone())
+            }
+        }
+        match is_folder(there, low) {
+            .Some(true) if item.folder => continue,
+            .Some(false) if !item.folder => {
+                if mode is .Fail { fail Failed { message: "${printable(name)} exists already" } }
+                if !(mode is .Replace) {
+                    let old = match try stored.get(low) { .Ok(i) => i, .Err(_) => NONE }
+                    if old != NONE && !changed(x.entries[old], item, mode is .Sync) { continue }
+                }
+                let _ = replaced.insert(low)
+            },
+            .Some(_) => {
+                if !below(tops, low) { fail conflict(name) }
+                let _ = replaced.insert(low)
+            },
+            .None => { if mode is .Freshen { continue } },
+        }
+        if !item.folder { p.count += 1 }
+        p.added.push(Item { path: item.path.clone(), name, folder: item.folder, size: item.size, modified: item.modified })
+    }
+    if p.added.is_empty() && mode is .Fail | .Replace { fail Failed { message: "nothing to add" } }
+    for i in 0..x.entries.len() {
+        let path = plain_name(x.entries[i].name)
+        if within(replaced, path) { p.names[i] = .Some(""); continue }
+        if !(mode is .Sync) { continue }
+        // Gone means that no copy is there; another error says nothing about the file, so it stays.
+        let low = std.text.lower(path)
+        let seen = false
+        let gone = true
+        for (top, full) in tops {
+            if low.len() <= top.len() || !low.starts_with(top) || low.byte(top.len()) != '/' { continue }
+            seen = true
+            let now = std.path.join_in(std.path.host_flavor(), full, path[top.len() + 1..path.len()].clone())
+            if !((try kind_at(now)) is .Ok(.None)) { gone = false }
+        }
+        if seen && gone {
+            p.names[i] = .Some("")
+            if !x.entries[i].folder { p.count += 1 }
+        }
+    }
+}
+
+priv fn below(tops: Vec<(str, str)>, path: str) -> bool { tops.any({ t => path.len() > t.0.len() && path.starts_with(t.0) && path.byte(t.0.len()) == '/' }) }
+
+/// Whether the file on the disk is another version: newer, with `both_ways` also older, or of another size.
+priv fn changed(old: Entry, new: Item, both_ways: bool) -> bool {
+    let .Some(t) = old.modified else { return true }
+    // ZIP stores every other second, and FAT disks do the same.
+    let newer = (new.modified.ns - t.ns) / 1_000_000_000
+    old.size != new.size || newer > 2 || (both_ways && newer < -2)
+}
+
+/// Reads the new archive and compares its content with what was planned.
+priv fn verify_change(temps: Vec<str>, x: Index, p: Plan, open: OpenOptions) needs { Host, Watch, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let bad = Failed { message: "the changed archive did not pass the check; the original was kept" }
+    let want: Map<str, u64> = Map.new()
+    let count: u64 = 0
+    for i in 0..x.entries.len() {
+        let e = x.entries[i]
+        let name = match p.names[i] { .Some(n) => n.clone(), .None => plain_name(e.name) }
+        if name.is_empty() { continue }
+        count += 1
+        let _ = want.insert(name, if e.folder { NONE } else { e.size })
+    }
+    for i in p.added {
+        count += 1
+        let _ = want.insert(i.name.clone(), if i.folder { NONE } else { i.size })
+    }
+    let a = Archive.open(temps[0], open)?
+    defer Archive.close(move a)
+    if a.index.entries.len() != count { fail bad }
+    for e in a.index.entries {
+        let size = if e.folder { NONE } else { e.size }
+        if !(match try want.get(plain_name(e.name)) { .Ok(v) => v == size, .Err(_) => false }) { fail bad }
+    }
+}
+
+// The formats.
+
+priv fn change_zip(out: NewFile, d: Disk, x: Index, p: Plan, o: PackOptions, mut report: Report) needs { Watch, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Failed } {
+    let (records, comment) = zip_records(d)?
+    let z = ZipOut.new()
+    for i in 0..x.entries.len() {
+        if p.names[i] is .Some(n) && n.is_empty() { continue }
+        z.keep(out, d, records[i], x.entries[i], p.names[i])?
+    }
+    z.add(out, p.added, o, mut report)?
+    z.close(out, comment)?
+}
+
+priv fn change_7z(out: NewFile, d: Disk, x: Index, p: Plan, o: PackOptions, mut report: Report) needs { Watch, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failed } {
+    let z = SevenOut.new(o)
+    let i: u64 = 0
+    while i < x.entries.len() {
+        let block = x.entries[i].stream
+        let ids: Vec<u64> = []
+        let files: Vec<File7> = []
+        let whole = true
+        // The entries of a block come together; the ones without data may be between them.
+        while i < x.entries.len() && (x.entries[i].stream == block || x.entries[i].stream == NONE) {
+            let e = x.entries[i]
+            let name = match p.names[i] { .Some(n) => n.clone(), .None => plain_name(e.name) }
+            i += 1
+            if name.is_empty() {
+                if e.stream != NONE { whole = false }
+                continue
+            }
+            let f = File7 { name, size: e.size, crc: e.crc, folder: e.folder, modified: e.modified, attributes: e.attributes }
+            if e.stream == NONE {
+                z.add_other(f)
+                if block == NONE { break }
+                continue
+            }
+            ids.push(i - 1)
+            files.push(f)
+        }
+        if ids.is_empty() { continue }
+        if whole { z.keep(out, d, x, block, files)? } else { z.repack(out, d, x, ids, files, o)? }
+    }
+    z.add(out, p.added, o, mut report)?
+    z.close(out, x.hidden)?
+}
+
+priv fn change_tar(out: NewFile, d: Disk, x: Index, p: Plan, o: PackOptions) needs { Watch, std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let moved: Map<str, str> = Map.new()
+    let names: Vec<Option<str>> = []
+    let total = d.size()
+    for i in 0..x.entries.len() {
+        names.push(p.names[i].clone())
+        if p.names[i] is .Some(n) { let _ = moved.insert(x.entries[i].name.clone(), n.clone()) }
+    }
+    let items: Vec<Item> = []
+    for i in p.added {
+        total += i.size
+        items.push(Item { path: i.path.clone(), name: i.name.clone(), folder: i.folder, size: i.size, modified: i.modified, attributes: i.attributes })
+    }
+    let s = Supply.new(items, true)
+    s.old = .Some(TarCopy.new(d, x.format, names, moved)?)
+    write_stream(out, x.format.outer() ?? .Stored, mut s, d, total, .None, o)?
+}

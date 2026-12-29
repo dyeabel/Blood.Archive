@@ -1,0 +1,113 @@
+/// BLAKE2sp, a checksum that RAR 5 can use: eight BLAKE2s take turns with 64 bytes each, a ninth joins them.
+namespace arc
+
+priv const B2_IV: [u32; 8] = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19]
+
+priv const B2_ORDER: [u8; 160] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3,
+    11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4, 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8,
+    9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13, 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9,
+    12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11, 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10,
+    6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5, 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0,
+]
+
+priv struct Blake { h: [u32; 8], size: u64 = 0, buf: [u8; 64], n: u64 = 0, last: bool }
+
+priv fn Blake.new(place: u32, depth: u32, last: bool) -> Blake {
+    let h = B2_IV
+    h[0] ^= 0x0208_0020
+    h[2] ^= place
+    h[3] ^= depth << 16 | 32 << 24
+    Blake { h, buf: [0; 64], last }
+}
+
+@inline
+@overflow(wrap)
+priv fn blake_mix(mut v: [u32; 16], a: u64, b: u64, c: u64, d: u64, x: u32, y: u32) {
+    v[a] = v[a] + v[b] + x
+    v[d] = (v[d] ^ v[a]).rotate_right(16)
+    v[c] = v[c] + v[d]
+    v[b] = (v[b] ^ v[c]).rotate_right(12)
+    v[a] = v[a] + v[b] + y
+    v[d] = (v[d] ^ v[a]).rotate_right(8)
+    v[c] = v[c] + v[d]
+    v[b] = (v[b] ^ v[c]).rotate_right(7)
+}
+
+priv fn Blake.block(mut s: Blake, b: [u8], end: bool) {
+    let m: [u32; 16] = [0; 16]
+    for i in 0..16 { m[i] = std.bytes.load_u32_le(b, 4 * i) }
+    let v: [u32; 16] = [0; 16]
+    for i in 0..8 {
+        v[i] = s.h[i]
+        v[i + 8] = B2_IV[i]
+    }
+    v[12] ^= (s.size & 0xffff_ffff).to_u32()
+    v[13] ^= (s.size >> 32).to_u32()
+    if end {
+        v[14] ^= 0xffff_ffff
+        if s.last { v[15] ^= 0xffff_ffff }
+    }
+    for r in 0..10 {
+        for k in 0u64..8 {
+            let x = m[B2_ORDER[16 * r + 2 * k].to_u64()]
+            let y = m[B2_ORDER[16 * r + 2 * k + 1].to_u64()]
+            let j = k & 3
+            if k < 4 { blake_mix(mut v, j, 4 + j, 8 + j, 12 + j, x, y) } else { blake_mix(mut v, j, 4 + (j + 1) % 4, 8 + (j + 2) % 4, 12 + (j + 3) % 4, x, y) }
+        }
+    }
+    for i in 0..8 { s.h[i] ^= v[i] ^ v[i + 8] }
+}
+
+priv fn Blake.update(mut s: Blake, b: [u8]) {
+    let at: u64 = 0
+    while at < b.len() {
+        // The last block waits, because it is marked.
+        if s.n == 64 {
+            s.size += 64
+            let full = s.buf
+            s.block(full, false)
+            s.n = 0
+        }
+        let n = std.num.min(64 - s.n, b.len() - at)
+        for i in 0..n { s.buf[s.n + i] = b[at + i] }
+        s.n += n
+        at += n
+    }
+}
+
+priv fn Blake.finish(mut s: Blake) -> [u8; 32] {
+    s.size += s.n
+    for i in s.n..64 { s.buf[i] = 0 }
+    let full = s.buf
+    s.block(full, true)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = (s.h[i / 4] >> (8 * (i % 4)).to_u32()).to_u8() }
+    out
+}
+
+pub struct Blake2sp { leaves: Vec<Blake>, at: u64 = 0 }
+
+pub fn Blake2sp.new() -> Blake2sp { Blake2sp { leaves: Vec.from_fn(8, { i => Blake.new(i.to_u32(), 0, i == 7) }) } }
+
+pub fn Blake2sp.update(mut s: Blake2sp, b: [u8]) {
+    let k: u64 = 0
+    while k < b.len() {
+        let n = std.num.min(64 - s.at % 64, b.len() - k)
+        s.leaves[s.at / 64 % 8].update(b[k..k + n])
+        s.at += n
+        k += n
+    }
+}
+
+pub fn Blake2sp.finish(mut s: Blake2sp) -> [u8; 32] {
+    let root = Blake.new(0, 1, true)
+    for i in 0..8 { root.update(s.leaves[i].finish()) }
+    root.finish()
+}
+
+test "BLAKE2sp of nothing" {
+    let s = Blake2sp.new()
+    let h = s.finish()
+    assert h[0] == 0xdd && h[1] == 0x0e && h[2] == 0x89 && h[30] == 0xca && h[31] == 0x4f
+}

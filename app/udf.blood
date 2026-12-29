@@ -1,0 +1,222 @@
+/// UDF, the file system of DVDs, Blu-ray discs and the installation images of Windows.
+namespace arc
+
+/// Pieces of all files together.
+priv const MOST_PIECES: u64 = 8_000_000
+
+priv enum Partition {
+    /// A plain range of sectors: the first one, and how many.
+    Range { first: u64, count: u64 }
+    /// Blocks that are the content of a file in another partition.
+    Inside { parts: Vec<(u64, u64)> }
+}
+
+priv struct UdfNode { folder: bool, link: bool, size: u64, modified: Option<std.time.Timestamp>, parts: Vec<(u64, u64)> }
+
+/// Every structure starts with a tag that has its own checksum.
+priv fn udf_tag(b: [u8]) -> u64 fails { Failed } {
+    let t = cut(b, 0, 16)?
+    let sum: u64 = 0
+    for i in 0..16 { if i != 4 { sum += t[i].to_u64() } }
+    if sum & 255 != t[4].to_u64() { fail bad("a UDF structure has a wrong checksum") }
+    u16_at(t, 0)
+}
+
+priv fn udf_time(b: [u8], at: u64) -> Option<std.time.Timestamp> fails { Failed } {
+    let t = cut(b, at, 12)?
+    let zone = (u16_at(t, 0) & 0xfff).to_i64()
+    if zone >= 0x800 { zone -= 0x1000 }
+    if zone < -1440 || zone > 1440 { zone = 0 }
+    zoned_time(u16_at(t, 2).to_i64(), t[4].to_u64(), t[5].to_u64(), t[6].to_u64(), t[7].to_u64(), t[8].to_u64(), zone)
+}
+
+/// Names start with the size of their characters in bits.
+priv fn udf_name(b: [u8]) -> str {
+    if b.is_empty() { return "" }
+    if b[0] == 16 { return utf16_be(b[1..b.len()]) }
+    let w: Vec<u16> = []
+    for i in 1..b.len() { w.push(b[i].to_u16()) }
+    from_utf16(w)
+}
+
+/// `false` when the image has no UDF.
+pub fn has_udf(d: Disk) -> bool needs { Watch, std.sys.Fs } {
+    for sector in 16u64..32 {
+        let b = read_place(d, sector * SECTOR, 6) catch { _ => return false }
+        if b[1] == 'N' && b[2] == 'S' && b[3] == 'R' && b[4] == '0' && (b[5] == '2' || b[5] == '3') { return true }
+    }
+    false
+}
+
+pub fn read_udf(d: Disk, mut x: Index) needs { Watch, std.sys.Fs } fails { Failed } {
+    let partitions: Vec<Partition> = []
+    let root = udf_mount(d, mut partitions)?
+    let seen: Set<(u64, u64)> = Set.new<(u64, u64)>()
+    let pieces: u64 = 0
+    udf_walk(d, mut x, partitions, root, "", 0, mut seen, mut pieces)?
+}
+
+/// The address in a long description of a place: a block and its partition.
+priv fn udf_place(b: [u8], at: u64) -> (u64, u64) fails { Failed } { (n32(b, at + 4)?, n16(b, at + 8)?) }
+
+/// Finds the partitions, and returns the place of the root folder.
+priv fn udf_mount(d: Disk, mut partitions: Vec<Partition>) -> (u64, u64) needs { Watch, std.sys.Fs } fails { Failed } {
+    let end = d.size() / SECTOR
+    let anchor: Vec<u8> = []
+    for sector in [256u64, end - std.num.min(end, 257), end - std.num.min(end, 1)] {
+        let b = read_place(d, sector * SECTOR, 512) catch { _ => continue }
+        if (try udf_tag(b)) is .Ok(2) { anchor = b; break }
+    }
+    if anchor.is_empty() { fail bad("the UDF volume has no anchor") }
+    // The second one is a copy of the first.
+    let volume: Vec<u8> = []
+    let ranges: Vec<(u64, u64, u64)> = []
+    for k in 0..2 {
+        if !volume.is_empty() { break }
+        ranges.clear()
+        let len = u32_at(anchor, 16 + 8 * k)
+        let start = u32_at(anchor, 20 + 8 * k)
+        for i in 0..std.num.min((len + SECTOR - 1) / SECTOR, 256) {
+            let b = read_place(d, (start + i) * SECTOR, SECTOR) catch { _ => break }
+            let kind = udf_tag(b) catch { _ => break }
+            if kind == 5 { ranges.push((u16_at(b, 22), u32_at(b, 188), u32_at(b, 192))) }
+            if kind == 6 { volume = b }
+            if kind == 8 { break }
+        }
+    }
+    if volume.is_empty() { fail bad("the UDF volume has no description") }
+    if u32_at(volume, 212) != SECTOR { fail bad("UDF with blocks that do not have 2048 bytes is not supported") }
+    let maps = cut(volume, 440, u32_at(volume, 264))?
+    let at: u64 = 0
+    let inside: Vec<(u64, u64, u64)> = []
+    for _ in 0..u32_at(volume, 268) {
+        let len = std.num.max(n8(maps, at + 1)?, 6)
+        let m = cut(maps, at, len)?
+        at += len
+        let number: u64 = 0
+        if m[0] == 1 {
+            number = u16_at(m, 4)
+        } else if m[0] == 2 && std.text.from_utf8_lossy(cut(m, 5, 23)?) == "*UDF Metadata Partition" {
+            number = n16(m, 38)?
+            inside.push((partitions.len(), n32(m, 40)?, n32(m, 44)?))
+        } else {
+            fail bad("UDF of a rewritable disc is not supported")
+        }
+        let found = false
+        for r in ranges {
+            if !found && r.0 == number {
+                partitions.push(.Range { first: r.1, count: r.2 })
+                found = true
+            }
+        }
+        if !found { fail bad("a UDF partition is missing") }
+    }
+    for (k, file, mirror) in inside {
+        // Until its own file is known, the entry stands for the partition below it.
+        let pieces: u64 = 0
+        let node = udf_node(d, partitions, (file, k), mut pieces) catch { _ => udf_node(d, partitions, (mirror, k), mut pieces)? }
+        partitions[k] = .Inside { parts: node.parts }
+    }
+    let set = udf_block(d, partitions, udf_place(volume, 248)?)?
+    if udf_tag(set)? != 256 { fail bad("the UDF volume has no root folder") }
+    udf_place(set, 400)?
+}
+
+/// Where a run of blocks lies in the image.
+priv fn udf_locate(partitions: Vec<Partition>, place: (u64, u64), len: u64) -> Vec<(u64, u64)> fails { Failed } {
+    if place.1 >= partitions.len() { fail bad("a UDF address leads out of its partition") }
+    let start = place.0 * SECTOR
+    match partitions[place.1] {
+        .Range { first, count } => {
+            if start + len > count * SECTOR { fail bad("a UDF address leads out of its partition") }
+            [(first * SECTOR + start, len)]
+        },
+        .Inside { parts } => part_of_parts(parts, start, len)?,
+    }
+}
+
+priv fn udf_block(d: Disk, partitions: Vec<Partition>, place: (u64, u64)) -> Vec<u8> needs { Watch, std.sys.Fs } fails { Failed } {
+    read_parts(d, udf_locate(partitions, place, SECTOR)?)?
+}
+
+/// Reads the description of a file or folder.
+priv fn udf_node(d: Disk, partitions: Vec<Partition>, place: (u64, u64), mut pieces: u64) -> UdfNode needs { Watch, std.sys.Fs } fails { Failed } {
+    let b = udf_block(d, partitions, place)?
+    let kind = udf_tag(b)?
+    let (time, lengths): (u64, u64) = if kind == 261 { (84, 168) } else if kind == 266 { (92, 208) } else { fail bad("a UDF file has no description") }
+    let size = u64_at(b, 56)
+    let table = lengths + 8 + u32_at(b, lengths)
+    let table_len = u32_at(b, lengths + 4)
+    let list: Vec<u8> = []
+    list.push_bytes(cut(b, table, table_len)?)
+    let parts: Vec<(u64, u64)> = []
+    let known: u64 = 0
+    let form = u16_at(b, 34) & 7
+    if form == 3 {
+        // A small file lies in its own description.
+        let block = place.0 + table / SECTOR
+        let (start, _) = udf_locate(partitions, (block, place.1), SECTOR)?[0]
+        parts.push((if start == NONE { NONE } else { start + table % SECTOR }, table_len))
+        known = table_len
+    } else {
+        if form > 1 { fail bad("a UDF file has an unknown layout") }
+        let wide: u64 = if form == 0 { 8 } else { 16 }
+        let at: u64 = 0
+        let tables: u64 = 0
+        while at + wide <= list.len() && known < size {
+            let head = u32_at(list, at)
+            let len = head & 0x3fff_ffff
+            let to = (u32_at(list, at + 4), if form == 0 { place.1 } else { u16_at(list, at + 8) })
+            at += wide
+            if len == 0 { break }
+            if head >> 30 == 3 {
+                // The table goes on in another block.
+                tables += 1
+                if tables > 100_000 { fail bad("the table of a UDF file has no end") }
+                let next = udf_block(d, partitions, to)?
+                let more: Vec<u8> = []
+                more.push_bytes(cut(next, 24, u32_at(next, 20))?)
+                list = more
+                at = 0
+                continue
+            }
+            if head >> 30 == 0 { for p in udf_locate(partitions, to, len)? { push_place(mut parts, p.0, p.1) } } else { parts.push((NONE, len)) }
+            if pieces + parts.len() > MOST_PIECES { fail bad("the image has too many pieces of files") }
+            known += len
+        }
+    }
+    if known < size { fail bad("a UDF file is cut short") }
+    pieces += parts.len()
+    // The last block is used only in part.
+    let left = size
+    for i in 0..parts.len() {
+        let n = std.num.min(parts[i].1, left)
+        parts[i] = (parts[i].0, n)
+        left -= n
+    }
+    UdfNode { folder: b[27] == 4, link: b[27] == 12, size, modified: udf_time(b, time)?, parts }
+}
+
+priv fn udf_walk(d: Disk, mut x: Index, partitions: Vec<Partition>, folder: (u64, u64), dir: str, depth: u64, mut seen: Set<(u64, u64)>, mut pieces: u64) needs { Watch, std.sys.Fs } fails { Failed } {
+    if depth > MOST_DEPTH || !seen.insert(folder) { fail bad("a folder contains itself") }
+    let node = udf_node(d, partitions, folder, mut pieces)?
+    if !node.folder || node.size > MOST_FOLDER { fail bad("a UDF folder is not one") }
+    let data = read_parts(d, node.parts)?
+    let at: u64 = 0
+    while at + 38 <= data.len() {
+        let b = data.view_of()[at..data.len()]
+        if udf_tag(b)? != 257 { fail bad("a UDF folder has an unknown entry") }
+        let len = b[19].to_u64()
+        let skipped = u16_at(b, 36)
+        let name = udf_name(cut(b, 38 + skipped, len)?)
+        let place = udf_place(b, 20)?
+        let flags = b[18]
+        at += (38 + skipped + len + 3) & ~3u64
+        // Deleted entries, and the one that leads back up.
+        if flags & 12 != 0 || name.is_empty() { continue }
+        let n = udf_node(d, partitions, place, mut pieces)?
+        let path = joined(dir, name)
+        x.add(Entry { name: path.clone(), folder: n.folder, link: n.link, size: if n.folder { 0 } else { n.size }, packed: NONE, modified: n.modified, parts: if n.folder { [] } else { n.parts.clone() } })?
+        if n.folder { udf_walk(d, mut x, partitions, place, path, depth + 1, mut seen, mut pieces)? }
+    }
+}

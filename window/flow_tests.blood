@@ -1,0 +1,364 @@
+/// The window without a window: what the user does, with real files.
+namespace arcwin
+
+/// Does what the window asks for until it is quiet; what needs Windows is written down instead.
+priv fn settle(mut s: State, temp: str) -> Vec<str> needs { Desk, arc.Host, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let seen: Vec<str> = []
+    let answers = std.sync.Channel.unbounded<Answer>()
+    defer std.sync.Channel.release(move answers)
+    while !s.wishes.is_empty() {
+        let all = s.wishes.clone()
+        s.wishes.clear()
+        for w in all {
+            match w {
+                .Read => s.answer(read_folder(s.folder, s.hidden)),
+                .Arrange => s.arrange(),
+                .Start { order } => {
+                    let a: Answer = provide { arc.Watch.Nobody } { try { run_order(order, temp, "", answers)? } catch { e => .Failed { order: order.clone(), why: e.message.clone() } } }
+                    while answers.try_recv() is .Ok(p) { s.answer(p) }
+                    s.answer(a)
+                },
+                .Launch { path, .. } => seen.push("launch $path"),
+                .Choose { title, .. } => seen.push("choose $title"),
+                .Quit => seen.push("quit"),
+                .Drag { files } => seen.push("drag ${files.len()}"),
+                .Move { from, to } => { let _ = try std.sys.Fs.rename(from, to); s.wish(.Read) },
+                .NewFolder { path } => { let _ = try std.sys.Fs.create_dir(path); s.wish(.Read) },
+                _ => {},
+            }
+        }
+    }
+    seen
+}
+
+priv fn names(s: State) -> str {
+    let out = ""
+    for r in s.rows { out = if out.is_empty() { r.name.clone() } else { "$out ${r.name}" } }
+    out
+}
+
+priv fn pick(mut s: State, name: str) { for i in 0..s.rows.len() { if s.rows[i].name == name { s.click(i, false, false) } } }
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) }
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    let t: Option<str> = try std.sys.Fs.read_text(path)
+    t ?? "?"
+}
+
+priv fn fresh(name: str) -> str needs { Desk, std.sys.Fs, std.sys.Env } {
+    let dir = joined(std.sys.Env.var_non_empty("TEMP") ?? ".", "blood-archive-test-${Desk.process()}-$name")
+    let _ = try std.sys.Fs.make_dir_all(joined(dir, "in\\sub"))
+    put(joined(dir, "in\\a.txt"), "first")
+    put(joined(dir, "in\\sub\\b.txt"), "second")
+    dir
+}
+
+test "create, look inside, change, extract" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows } {
+        let dir = fresh("flow")
+        let temp = joined(dir, "temp")
+        let s = State {}
+        s.browse(dir)
+        let _ = settle(mut s, temp)
+        assert names(s) == "in"
+        pick(mut s, "in")
+        s.act(.Create)
+        assert s.dialog is .Create && s.inputs.len() == 1
+        s.plan.format = .SevenZip
+        s.secret = "pass"
+        s.update(.Accept)
+        assert settle(mut s, temp).contains("choose Create Archive")
+        s.chose(.Output, [joined(dir, "out")])
+        let _ = settle(mut s, temp)
+        // It is open now, with a folder in it.
+        assert s.inside() && s.dialog is .None
+        assert s.shelves[0].list.archive == joined(dir, "out.7z")
+        assert names(s) == "in"
+        pick(mut s, "in")
+        s.act(.Open)
+        let _ = settle(mut s, temp)
+        assert names(s) == "sub a.txt"
+        // Renaming in an archive with a password keeps the password.
+        pick(mut s, "a.txt")
+        s.act(.Rename)
+        s.text.set("in/c.txt")
+        s.update(.Accept)
+        let _ = settle(mut s, temp)
+        assert names(s) == "sub c.txt"
+        // The same name again asks.
+        put(joined(dir, "c.txt"), "other")
+        s.receive([joined(dir, "c.txt")])
+        assert s.dialog is .Add { .. } && s.text.value == "in"
+        s.update(.Accept)
+        let _ = settle(mut s, temp)
+        assert s.dialog is .Exists { .. }
+        s.update(.Accept)
+        let _ = settle(mut s, temp)
+        assert s.dialog is .None && !s.bad
+        s.act(.ExtractFolder)
+        let _ = settle(mut s, temp)
+        assert text_of(joined(dir, "out\\in\\c.txt")) == "other"
+        assert text_of(joined(dir, "out\\in\\sub\\b.txt")) == "second"
+        // Again: it exists; both are kept.
+        s.act(.ExtractFolder)
+        let _ = settle(mut s, temp)
+        assert s.dialog is .Exists { .. }
+        s.update(.Other { at: 1 })
+        let _ = settle(mut s, temp)
+        assert text_of(joined(dir, "out\\in\\c (2).txt")) == "other"
+        pick(mut s, "c.txt")
+        s.act(.Delete)
+        s.update(.Accept)
+        let _ = settle(mut s, temp)
+        assert names(s) == "sub"
+        // A search goes through the folders below.
+        s.filter.set("B.T")
+        s.wish(.Arrange)
+        let _ = settle(mut s, temp)
+        assert names(s) == "sub/b.txt"
+        s.filter.set("")
+        // Out of the folder, then out of the archive, with the archive selected.
+        s.up()
+        let _ = settle(mut s, temp)
+        assert s.inside() && names(s) == "in"
+        s.up()
+        let _ = settle(mut s, temp)
+        assert !s.inside() && s.single() is .Some(i) && s.rows[i].name == "out.7z"
+        // Opening it again needs the password, and says so when it is wrong.
+        s.act(.Open)
+        let _ = settle(mut s, temp)
+        assert s.dialog is .Password { wrong: false, .. }
+        s.secret = "bad"
+        s.update(.Accept)
+        let _ = settle(mut s, temp)
+        assert s.dialog is .Password { wrong: true, .. }
+        s.update(.Close)
+        assert !s.inside() && !s.busy
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
+test "an archive in an archive, and saving a changed file" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows } {
+        let dir = fresh("nested")
+        let temp = joined(dir, "temp")
+        let s = State {}
+        let plan = Plan {}
+        s.start_with(Order { job: .Create { inputs: [joined(dir, "in")], output: joined(dir, "inner.zip"), plan, replace: false } })
+        let _ = settle(mut s, temp)
+        s.leave(0)
+        s.start_with(Order { job: .Create { inputs: [joined(dir, "inner.zip")], output: joined(dir, "outer.zip"), plan, replace: false } })
+        let _ = settle(mut s, temp)
+        assert names(s) == "inner.zip"
+        pick(mut s, "inner.zip")
+        s.act(.Open)
+        let _ = settle(mut s, temp)
+        assert s.shelves.len() == 2 && names(s) == "in"
+        assert s.opened.len() == 1 && s.opened[0].shown
+        let _ = look_at_opened(mut s)
+        // A change of the inner archive goes back into the outer one once it is left.
+        pick(mut s, "in")
+        s.act(.Delete)
+        s.update(.Accept)
+        let _ = settle(mut s, temp)
+        // Nothing would be left of the archive, so this is refused.
+        assert s.bad && names(s) == "in"
+        pick(mut s, "in")
+        s.act(.Open)
+        let _ = settle(mut s, temp)
+        pick(mut s, "sub")
+        s.act(.Delete)
+        s.update(.Accept)
+        let _ = settle(mut s, temp)
+        assert names(s) == "a.txt"
+        s.up()
+        let _ = settle(mut s, temp)
+        assert !look_at_opened(mut s)
+        s.up()
+        let _ = settle(mut s, temp)
+        assert s.shelves.len() == 1
+        assert look_at_opened(mut s) || look_at_opened(mut s)
+        assert s.dialog is .SaveBack { .. }
+        let before = s.shelves[0].list.things[0].size
+        s.update(.Accept)
+        let _ = settle(mut s, temp)
+        assert s.dialog is .None && s.shelves[0].list.things[0].size < before && !s.opened[0].changed
+        // Closing has nothing to ask.
+        s.update(.Shut)
+        assert settle(mut s, temp).contains("quit")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
+test "several archives, one of them damaged" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows } {
+        let dir = fresh("several")
+        let temp = joined(dir, "temp")
+        let s = State {}
+        s.start_with(Order { job: .Create { inputs: [joined(dir, "in")], output: joined(dir, "good.zip"), plan: Plan {}, replace: false } })
+        let _ = settle(mut s, temp)
+        s.leave(0)
+        put(joined(dir, "bad.zip"), "this is no archive")
+        s.receive([joined(dir, "good.zip"), joined(dir, "bad.zip")])
+        assert s.dialog is .Several { .. } && s.parcels.len() == 2
+        s.update(.Accept)
+        let _ = settle(mut s, temp)
+        assert s.parcels[0].done && !s.parcels[1].done && !s.parcels[1].result.is_empty()
+        assert text_of(joined(dir, "good\\in\\a.txt")) == "first"
+        assert !((try std.sys.Fs.exists(joined(dir, "bad"))) is .Ok(true))
+        s.update(.Accept)
+        let _ = settle(mut s, temp)
+        // Only the one that failed was tried again.
+        assert !((try std.sys.Fs.exists(joined(dir, "good (2)"))) is .Ok(true))
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
+test "the commands of Explorer go one after another" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows } {
+        let dir = fresh("quick")
+        let temp = joined(dir, "temp")
+        let s = State {}
+        orders_from(mut s, ["add-zip", joined(dir, "in")])
+        assert settle(mut s, temp) == ["quit"]
+        let t = State {}
+        orders_from(mut t, ["add-7z", joined(dir, "in")])
+        assert settle(mut t, temp) == ["quit"]
+        let u = State {}
+        orders_from(mut u, ["extract", "--to-folder", joined(dir, "in.7z"), joined(dir, "in.zip")])
+        // The folder of the second one is that of the first, so it asks.
+        let _ = settle(mut u, temp)
+        assert u.dialog is .Exists { .. }
+        u.update(.Other { at: 2 })
+        assert settle(mut u, temp) == ["quit"] || !u.results.is_empty()
+        let v = State {}
+        orders_from(mut v, ["checksums", joined(dir, "in\\a.txt")])
+        let _ = settle(mut v, temp)
+        assert v.dialog is .Sums { rows } && rows.len() == 1 && rows[0].sha == "a7937b64b8caa58f03721bb6bacf5c78cb235febe0e70b1b84cd99541461a08e"
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
+test "what is registered with Windows goes away again" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows } {
+        let base = "Software\\Blood.Archive-test-${Desk.process()}"
+        assert add_menu(base, "C:\\x\\w.exe") && add_types(base, "C:\\x\\w.exe")
+        assert Desk.read_key("$base\\Classes\\AllFilesystemObjects\\shell\\Blood.Archive\\shell\\07.add-zip\\command", "DelegateExecute") is .Some(c) && c == "{${class_of(7)}}"
+        assert Desk.read_key("$base\\Classes\\CLSID\\{${class_of(7)}}\\LocalServer32", "") is .Some("\"C:\\x\\w.exe\" --explorer-command add-zip")
+        assert remove_menu(base) && remove_types(base)
+        assert Desk.read_key("$base\\Classes\\AllFilesystemObjects\\shell\\Blood.Archive", "MUIVerb") is .None
+        assert Desk.read_key("$base\\Blood.Archive\\Capabilities", "ApplicationName") is .None
+        assert Desk.remove_key(base)
+    } }
+}
+
+test "the server for Explorer hands over the selection" {
+    provide { std.Unsafe } { provide { Win, Com } {
+        assert Win.com_start(0, 2) >= 0
+        let block = make_server()
+        let slot = Win.take(0x40, 8)
+        let ids = Win.take(0x40, 16)
+        let id = guid("00000001-0000-0000-c000-000000000046")
+        Win.poke(ids, id[0..16], 16)
+        assert Com.c2(method(block, 0), block, ids, slot) == 0 && peek64(slot) == block
+        let run = guid("7f9185b0-cb92-43c5-80a9-92277a4f7b54")
+        Win.poke(ids, run[0..16], 16)
+        // The factory is no command, but it makes one.
+        assert Com.c2(method(block, 0), block, ids, slot) != 0
+        assert Com.c3(method(block, 3), block, 0, ids, slot) == 0 && peek64(slot) == block + 16
+        let selection = guid("1c9cd5bb-98e9-4491-a60f-31aacc72b83c")
+        Win.poke(ids, selection[0..16], 16)
+        assert Com.c2(method(block + 16, 0), block + 16, ids, slot) == 0 && peek64(slot) == block + 32
+        assert Com.c1(method(block + 16, 3), block + 16, 0) == 0
+    } }
+}
+
+test "names, paths and versions" {
+    assert above("C:\\a\\b") == "C:\\a" && above("C:\\a") == "C:\\" && above("C:\\") == "" && above("a/b") == "a" && above("a") == ""
+    assert leaf("C:\\a\\b\\") == "b" && joined("C:\\", "a") == "C:\\a" && joined("C:\\a", "b") == "C:\\a\\b"
+    assert exact(1234567) == "1,234,567" && exact(12) == "12"
+    assert !name_problem("a:b").is_empty() && !name_problem("a.").is_empty() && name_problem("a.txt").is_empty()
+    assert version_of("0.10.0") is .Some(v) && v > (0, 9, 9)
+    assert version_of("1.2") is .None
+}
+
+test "the feed of updates" {
+    let sum = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    let good = "{\"version\":\"9.0.0\",\"url\":\"$PROJECT/releases/download/v9.0.0/a.zip\",\"sha256hash\":\"$sum\",\"size\":10}"
+    assert (try read_feed(good)) is .Ok(.Some(_))
+    assert (try read_feed(good.replace("9.0.0\",\"url", "0.7.0\",\"url"))) is .Ok(.None)
+    assert (try read_feed(good.replace("dyeabel", "somebody"))) is .Err(_)
+    assert (try read_feed(good.replace("\"size\":10", "\"size\":0"))) is .Err(_)
+    assert (try read_feed("<html>")) is .Err(_)
+}
+
+test "an update keeps the old files, and puts them back when it fails" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows } {
+        let dir = fresh("swap")
+        let new = joined(dir, "update.staging\\new")
+        let _ = try std.sys.Fs.make_dir_all(new)
+        put(joined(dir, EXE), "old")
+        put(joined(dir, "mine.txt"), "mine")
+        put(joined(new, EXE), "new")
+        assert swap(new, dir) is .None
+        assert text_of(joined(dir, EXE)) == "new" && text_of(joined(dir, "update.old\\$EXE")) == "old" && text_of(joined(dir, "mine.txt")) == "mine"
+        // A folder in the place of a file cannot be copied.
+        put(joined(new, EXE), "newer")
+        let _ = try std.sys.Fs.make_dir_all(joined(new, "README.md"))
+        assert swap(new, dir) is .Some(_)
+        assert text_of(joined(dir, EXE)) == "new"
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
+test "settings survive, and a broken file does not matter" {
+    let s = State {}
+    s.dark = false
+    s.editor = "C:\\a \"b\"\\e.exe"
+    s.plan = Plan { format: .TarZst, level: .Fast, dictionary: 32, solid: false }
+    s.presets.push(Plan { format: .SevenZip })
+    let t = State {}
+    t.load(s.settings())
+    assert !t.dark && t.editor == s.editor && t.plan.format is .TarZst && t.plan.level is .Fast && t.plan.dictionary == 32 && !t.plan.solid && t.presets.len() == 1
+    let u = State {}
+    u.load("{ \"dark\": 3, \"plan\": [], ")
+    u.load("{ \"dark\": 3, \"plan\": [], \"editor\": {} }")
+    assert u.dark && u.plan.format is .Zip
+}
+
+test "another program is run, and stopped when the job is" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks } {
+        let counter = std.sync.Shared.new(arc.Counter.new())
+        defer std.sync.Shared.release(move counter)
+        provide { arc.Watch.Count(counter) } {
+            let c = std.sys.command("C:\\Windows\\System32\\cmd.exe")
+            for a in ["/d", "/c", "echo hello"] { std.sys.arg(mut c, a) }
+            assert (try run_watched(c)) is .Ok(r) && r.stdout.trim() == "hello" && r.status is .Code { code: 0 }
+            let start = std.sys.Clock.now()
+            counter.with({ x => x.stop.store(true, .Relaxed) })
+            let long = std.sys.command("C:\\Windows\\System32\\ping.exe")
+            for a in ["-n", "20", "127.0.0.1"] { std.sys.arg(mut long, a) }
+            assert (try run_watched(long)) is .Err(e) && e.message == "cancelled"
+            assert std.sys.Clock.now() - start < 5_000_000_000
+        }
+        assert (try std.sys.Process.run_status(std.sys.command("C:\\no\\such.exe"))) is .Err(_)
+    } }
+}
+
+test "only one window prepares an update" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows } {
+        let dir = fresh("lock")
+        let _ = try std.sys.Fs.make_dir_all(joined(dir, "data"))
+        let _ = try std.sys.Fs.make_dir_all(joined(dir, "update.staging\\new"))
+        if (std.sys.Fs.try_lock_path(joined(dir, LOCK)) catch { _ => .None }) is .Some(guard) {
+            clean_up(dir)
+            // The update of the other window is still there.
+            assert (try std.sys.Fs.exists(joined(dir, "update.staging"))) is .Ok(true)
+            std.sys.Fs.Lock.release(move guard)
+        } else { assert false }
+        clean_up(dir)
+        assert (try std.sys.Fs.exists(joined(dir, "update.staging"))) is .Ok(false)
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}

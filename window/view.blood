@@ -1,0 +1,580 @@
+/// The main window: toolbar, path, table, details, and the line with the work.
+namespace arcwin
+
+/// Where the text fields are, so that they can get the keyboard.
+pub fn field_id(field: u8) -> ui.Id {
+    let root = ui.Id.root()
+    match field {
+        FILTER => root.child("all").child("main").child("paths").child("filter").child("field").child("text"),
+        PATH => root.child("all").child("main").child("paths").child("path").child("field").child("text"),
+        EDITOR => root.child("all").child("dialog").child("down").child("across").child("panel").child("body").child("editor").child("field").child("text"),
+        SECRET => root.child("all").child("dialog").child("down").child("across").child("panel").child("body").child("secret").child("box"),
+        _ => root.child("all").child("dialog").child("down").child("across").child("panel").child("body").child("text").child("field").child("text"),
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let k = Look.of(s.dark)
+    let st = v.style(ui.Style { bg: .Some(k.bg) })
+    v.stack("all", ui.Box { w: .Fill, h: .Fill, style: st }) { mut v =>
+        if s.quick { quick_view(s, mut v, k) } else {
+            v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                toolbar(s, mut v, k)
+                path_bar(s, mut v, k)
+                v.row("middle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    table(s, mut v, k)
+                    if s.info && s.width >= 820.0 { details(s, mut v, k) }
+                }
+                if s.busy { job_line(s, mut v, k) }
+                status(s, mut v, k)
+            }
+            if s.dialog is .None { shortcuts(s, mut v) }
+        }
+        dialogs(s, mut v, k)
+        popup(s, mut v, k)
+    }
+}
+
+priv fn shortcuts(s: State, mut v: ui.View<Msg>) {
+    let ctrl = ui.Mods { cmd: true }
+    let shift = ui.Mods { shift: true }
+    let alt = ui.Mods { opt: true }
+    let none = ui.Mods {}
+    let plain: [(ui.KeyIn, Act); 8] = [(.Enter, .Open), (.F { n: 2 }, .Rename), (.F { n: 4 }, .Edit), (.F { n: 5 }, .Refresh), (.F { n: 7 }, .NewFolder), (.Delete, .Delete), (.Backspace, .Up), (.Insert, .AddFiles)]
+    for (key, act) in plain { v.key(key, none, .Do { act }) }
+    let with_ctrl: [(ui.KeyIn, Act); 10] = [
+        (.Enter, .OpenInside), (.Char { ch: 'o' }, .OpenArchive), (.Char { ch: 'n' }, .Create), (.Char { ch: 'e' }, .ExtractTo), (.Char { ch: 'l' }, .TypePath),
+        (.Char { ch: 'f' }, .Find), (.Char { ch: 'a' }, .All), (.Char { ch: 'c' }, .Copy), (.Char { ch: 'v' }, .Paste), (.Char { ch: 't' }, .Test),
+    ]
+    for (key, act) in with_ctrl { v.key(key, ctrl, .Do { act }) }
+    v.key(.Enter, shift, .Do { act: .Program })
+    v.key(.Enter, alt, .Do { act: .Info })
+    v.key(.Up, alt, .Do { act: .Up })
+    v.key(.Escape, none, .Close)
+    let steps: [(ui.KeyIn, Step); 6] = [(.Up, .Up), (.Down, .Down), (.PageUp, .PageUp), (.PageDown, .PageDown), (.Home, .First), (.End, .Last)]
+    for (key, step) in steps {
+        v.key(key, none, .Go { step, shift: false })
+        v.key(key, shift, .Go { step, shift: true })
+    }
+    if s.typing { v.key(.Enter, none, .Accept) }
+}
+
+/// Opens a menu below the button that was pressed.
+pub fn opens(mut v: ui.View<Msg>, menu: Menu) {
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        if e.kind is .Down { button: .Left, .. } { .Send(.Show { menu, x: e.rect.x, y: e.rect.y + e.rect.h + 4.0 }) } else { .Pass }
+    }
+}
+
+priv fn toolbar(s: State, mut v: ui.View<Msg>, k: Look) {
+    let st = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("top", ui.Box { h: .Fixed { pt: TOP }, gap: 2.0, align: .Center, style: st }) { mut v =>
+        let can = s.can(.ExtractTo)
+        tool(mut v, "extract", "tray.and.arrow.down", "Extract", can, k, true, .Do { act: .ExtractTo })
+        small(mut v, "ways", "chevron.down", "More ways to extract", can, s.menu is .Extract, k, .None)
+        if can { opens(mut v, .Extract) }
+        v.spacer("gap1", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+        tool(mut v, "open", "folder", "Open", s.can(.OpenArchive), k, false, .Do { act: .OpenArchive })
+        tool(mut v, "create", "plus", "Create", s.can(.Create), k, false, .Do { act: .Create })
+        if s.inside() { tool(mut v, "add", "doc", "Add Files", s.can(.AddFiles), k, false, .Do { act: .AddFiles }) }
+        tool(mut v, "test", "checkmark.circle", "Test", s.can(.Test), k, false, .Do { act: .Test })
+        if s.width >= 900.0 {
+            tool(mut v, "edit", "pencil", "Rename", s.can(.Rename), k, false, .Do { act: .Rename })
+            tool(mut v, "delete", "trash", "Delete", s.can(.Delete), k, false, .Do { act: .Delete })
+        }
+        v.spacer("wide", .Fill, .Fixed { pt: 1.0 })
+        if s.news is .Ready { version } { tool(mut v, "news", "arrow.clockwise", "Restart to Update to $version", !s.busy, k, false, .Set { what: .Restart }) }
+        small(mut v, "info", "info.circle", if s.info { "Hide the details" } else { "Show the details" }, true, s.info, k, .Do { act: .Info })
+        small(mut v, "more", "ellipsis", "More", true, s.menu is .More, k, .None)
+        opens(mut v, .More)
+    }
+    rule(mut v, "top line", k)
+}
+
+/// A step of the path: its text, the archive that it is in, and the path there.
+priv fn crumbs(s: State) -> Vec<(str, u64, str, str)> {
+    let out: Vec<(str, u64, str, str)> = [("This PC", arc.NONE, "", "house")]
+    let disk = if s.inside() { above(s.outermost()) } else { s.folder.clone() }
+    let at: u64 = 0
+    while at < disk.len() {
+        let end = at
+        while end < disk.len() && disk.byte(end) != '\\' && disk.byte(end) != '/' { end += 1 }
+        if end > at { out.push((disk[at..end].clone(), arc.NONE, if end == 2 && disk.byte(1) == ':' { "${disk[0..2]}\\" } else { disk[0..end].clone() }, "")) }
+        at = end + 1
+    }
+    for n in 0..s.shelves.len() {
+        let shelf = s.shelves[n]
+        out.push((leaf(if shelf.entry.is_empty() { shelf.list.archive } else { shelf.entry }), n, "", "tray"))
+        let from: u64 = 0
+        while from < shelf.folder.len() {
+            let end = from
+            while end < shelf.folder.len() && shelf.folder.byte(end) != '/' { end += 1 }
+            if end > from { out.push((shelf.folder[from..end].clone(), n, shelf.folder[0..end].clone(), "")) }
+            from = end + 1
+        }
+    }
+    out
+}
+
+priv fn path_bar(s: State, mut v: ui.View<Msg>, k: Look) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("paths", ui.Box { h: .Fixed { pt: PATHS }, gap: 6.0, align: .Center, style: st }) { mut v =>
+        small(mut v, "up", "arrow.up", "Up", s.can(.Up), false, k, .Do { act: .Up })
+        if s.typing {
+            entry_field(mut v, "path", "Path", s.place, PATH, k)
+        } else {
+            let bar = v.style(ui.Style { clip_children: true })
+            v.row("crumbs", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: 1.0, align: .Center, style: bar }) { mut v =>
+                let all = crumbs(s)
+                // Only the end of a long path has room.
+                let room = s.width - 330.0
+                let first = all.len()
+                while first > 0 {
+                    let w = all[first - 1].0.len().to_f32() * 7.2 + 34.0
+                    if room < w && first < all.len() { break }
+                    room -= w
+                    first -= 1
+                }
+                if first > 0 { label(mut v, "cut", "…  ", 13.0, ui.FACE_REGULAR, k.faint) }
+                for i in first..all.len() {
+                    let (text, shelf, path, icon) = all[i]
+                    let last = i + 1 == all.len()
+                    if i > first { v.row_ix(1000 + i, ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 26.0 }, align: .Center }) { mut v => symbol(mut v, "s", "chevron.right", 12.0, 8.0, k.faint) } }
+                    let one = v.style(ui.Style { hover_bg: if last { .None } else { .Some(k.raised) }, radius: 6.0, pad: ui.Insets.xy(6.0, 0.0) })
+                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center, style: one }) { mut v =>
+                        if !icon.is_empty() { symbol(mut v, "i", icon, 15.0, 13.0, if last { k.accent } else { k.muted }) }
+                        label(mut v, "t", text, 13.0, if last { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if last { k.text } else { k.muted })
+                    }
+                    if !last { v.on_click(.Crumb { shelf, path: path.clone() }) }
+                    v.describe_label(text)
+                }
+            }
+        }
+        v.row("find", ui.Box { w: .Fixed { pt: 17.0 }, h: .Fixed { pt: 30.0 }, align: .Center }) { mut v => symbol(mut v, "i", "magnifyingglass", 16.0, 13.0, k.faint) }
+        v.col("filter", ui.Box { w: .Fixed { pt: 200.0 } }) { mut v => bare_field(mut v, if s.inside() { "Search the archive" } else { "Filter this folder" }, s.filter, FILTER, k) }
+        if !s.filter.value.is_empty() { small(mut v, "clear", "xmark", "Clear the filter", true, false, k, .Close) }
+    }
+}
+
+/// A text field with a key of its own, so that `field_id` knows it.
+pub fn entry_field(mut v: ui.View<Msg>, key: str, name: str, f: ui.TextField, field: u8, k: Look) {
+    v.col(key, ui.Box { w: .Fill }) { mut v => bare_field(mut v, name, f, field, k) }
+}
+
+priv fn bare_field(mut v: ui.View<Msg>, name: str, f: ui.TextField, field: u8, k: Look) {
+    v.stack("field", ui.Box { h: .Fixed { pt: 32.0 } }) { mut v =>
+        let id = v.scope_id().child("text")
+        let st = v.style(ui.Style { bg: .Some(k.panel), border: .Some(k.line), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(k.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR), focus_for: id })
+        v.text_field("text", name, f, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move change => .Field { field, change: move change } }
+    }
+}
+
+priv struct Widths { size: f32, packed: f32, kind: f32, time: f32 }
+
+priv fn widths(s: State) -> Widths {
+    let w = s.width - if s.info && s.width >= 820.0 { INFO } else { 0.0 }
+    Widths { size: if w > 380.0 { 92.0 } else { 0.0 }, packed: if w > 700.0 { 92.0 } else { 0.0 }, kind: if w > 600.0 { 104.0 } else { 0.0 }, time: if w > 520.0 { 132.0 } else { 0.0 } }
+}
+
+priv fn heading(mut v: ui.View<Msg>, key: str, text: str, by: Column, s: State, w: f32, right: bool, lead: f32, k: Look) {
+    if w == 0.0 { return }
+    let on = s.column == by
+    let st = v.style(ui.Style { hover_bg: .Some(k.hover), pad: ui.Insets { left: lead, top: 0.0, right: 0.0, bottom: 0.0 } })
+    v.row(key, ui.Box { w: if w < 0.0 { .Fill } else { .Fixed { pt: w } }, h: .Fixed { pt: 24.0 }, gap: 4.0, align: .Center, justify: if right { .End } else { .Start }, style: st }) { mut v =>
+        label(mut v, "t", text, 12.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { k.text } else { k.muted })
+        if on { symbol(mut v, "a", if s.reverse { "chevron.down" } else { "chevron.up" }, 11.0, 8.0, k.muted) }
+    }
+    v.on_click(.Sort { by })
+    v.describe_label("Sort by $text")
+}
+
+priv fn table(s: State, mut v: ui.View<Msg>, k: Look) {
+    let w = widths(s)
+    let drives = !s.inside() && s.folder.is_empty()
+    v.col("table", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let head = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 0.0, right: 21.0, bottom: 0.0 } })
+        v.row("head", ui.Box { h: .Fixed { pt: HEAD - 1.0 }, align: .Center, style: head }) { mut v =>
+            heading(mut v, "name", "Name", .Name, s, -1.0, false, 0.0, k)
+            heading(mut v, "size", if drives { "Total" } else { "Size" }, .Size, s, w.size, true, 0.0, k)
+            if s.inside() || drives { heading(mut v, "packed", if drives { "Free" } else { "Packed" }, .Packed, s, w.packed, true, 0.0, k) }
+            heading(mut v, "kind", "Type", .Kind, s, w.kind, false, 12.0, k)
+            heading(mut v, "time", "Modified", .Modified, s, w.time, false, 6.0, k)
+        }
+        rule(mut v, "line", k)
+        v.row("area", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.rows.is_empty() { nothing(s, mut v, k) } else {
+                let first = (s.offset / ROW).to_u64()
+                let end = std.num.min(first + (s.room() / ROW).to_u64() + 2, s.rows.len())
+                let clip = v.style(ui.Style { clip_children: true, pad: ui.Insets { left: 6.0, top: 4.0, right: 2.0, bottom: 0.0 } })
+                v.list("rows", ui.Box { w: .Fill, h: .Fill, style: clip }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW - s.offset, sticky: .None, count: s.rows.len() }) { mut v =>
+                    for i in first..end { row_view(s, mut v, i, w, drives, k) }
+                }
+                v.on_input_masked(ui.InputMask.of(.Down).with(.Wheel)) { move e =>
+                    match e.kind {
+                        .Wheel { dy, .. } => .Send(.Wheel { by: dy }),
+                        .Down { button, .. } => .Send(.Blank { right: button is .Right, x: e.rect.x + e.x, y: e.rect.y + e.y }),
+                        _ => .Pass,
+                    }
+                }
+                scrollbar(s, mut v, k)
+            }
+        }
+    }
+}
+
+priv fn row_view(s: State, mut v: ui.View<Msg>, i: u64, w: Widths, drives: bool, k: Look) {
+    let r = s.rows[i]
+    let on = s.marked[i]
+    let st = v.style(ui.Style {
+        bg: .Some(if on { k.chosen } else { ui.Color.clear() }), hover_bg: .Some(if on { k.chosen } else { k.hover }), radius: 6.0, pad: ui.Insets.xy(6.0, 0.0)
+        border_w: 1.0, border: .Some(if i == s.cursor && on { k.accent.with_alpha(0.45) } else { ui.Color.clear() })
+    })
+    v.row_ix(i, ui.Box { h: .Fixed { pt: ROW }, align: .Center, style: st }) { mut v =>
+        file_icon(mut v, r, k)
+        v.spacer("gap", .Fixed { pt: 9.0 }, .Fixed { pt: 1.0 })
+        line(mut v, "name", r.name, .Fill, 19.0, 13.0, ui.FACE_REGULAR, k.text)
+        let size = if r.size == arc.NONE || (r.folder && r.size == 0) { "" } else { arc.human(r.size) }
+        if w.size > 0.0 { line(mut v, "size", size, .Fixed { pt: w.size }, 18.0, 12.5, ui.FACE_REGULAR, k.muted, .Right) }
+        if w.packed > 0.0 && (s.inside() || drives) { line(mut v, "packed", if r.packed == arc.NONE || (r.packed == 0 && (r.folder || r.size > 0)) { "" } else { arc.human(r.packed) }, .Fixed { pt: w.packed }, 18.0, 12.5, ui.FACE_REGULAR, k.muted, .Right) }
+        if w.kind > 0.0 {
+            v.spacer("gap2", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
+            line(mut v, "kind", r.kind, .Fixed { pt: w.kind - 12.0 }, 18.0, 12.5, ui.FACE_REGULAR, k.muted)
+        }
+        if w.time > 0.0 {
+            v.spacer("gap3", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+            line(mut v, "time", r.date, .Fixed { pt: w.time - 6.0 }, 18.0, 12.5, ui.FACE_REGULAR, k.muted)
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up)) { move e =>
+        let x = e.rect.x + e.x
+        let y = e.rect.y + e.y
+        match e.kind {
+            .Down { button, clicks } => .Send(.Row { at: i, clicks, right: button is .Right, shift: e.mods.shift, ctrl: e.mods.cmd, x, y }),
+            .Move => if s.press is .Some(_) { .Send(.Moved { x, y }) } else { .Pass },
+            .Up { .. } => if s.press is .Some(_) { .Send(.Released) } else { .Take },
+            _ => .Pass,
+        }
+    }
+    v.describe_label(r.name)
+}
+
+/// The colour tells folders, archives and programs apart before the name is read.
+pub fn file_icon(mut v: ui.View<Msg>, r: Row, k: Look) {
+    let (icon, color) = if r.fixed && !(r.kind is "Folder") { (if r.kind is "Network drive" { "globe" } else { "recordingtape" }, k.muted) } else if r.folder { ("folder", k.folder) } else if is_archive(r.name) { ("tray", k.accent) } else {
+        match arc.extension(r.name) {
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "svg" | "tif" | "heic" => ("photo", k.good),
+            "exe" | "msi" | "bat" | "cmd" | "ps1" | "com" => ("terminal", k.warn),
+            "txt" | "md" | "log" | "ini" | "json" | "xml" | "csv" | "doc" | "docx" | "pdf" | "rtf" | "toml" | "yml" | "yaml" => ("doc.text", k.muted),
+            _ => ("doc", k.muted),
+        }
+    }
+    symbol(mut v, "icon", icon, 19.0, 16.0, color)
+}
+
+priv fn scrollbar(s: State, mut v: ui.View<Msg>, k: Look) {
+    let room = s.room()
+    let all = s.rows.len().to_f32() * ROW + 8.0
+    if all <= room { v.spacer("bar", .Fixed { pt: 12.0 }, .Fill); return }
+    let long = std.num.max(room * room / all, 36.0)
+    let top = s.offset / (all - room) * (room - long)
+    v.col("bar", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fill }) { mut v =>
+        v.spacer("before", .Fill, .Fixed { pt: top })
+        v.row("thumb", ui.Box { h: .Fixed { pt: long } }) { mut v =>
+            v.spacer("side", .Fixed { pt: 3.0 }, .Fill)
+            v.rect("t", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(k.faint.with_alpha(0.55)), hover_bg: .Some(k.faint), radius: 3.0 }) })
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Wheel)) { move e =>
+        match e.kind {
+            .Down { .. } | .Move => .Send(.Slide { to: (e.y - long * 0.5) / (room - long) * (all - room) }),
+            .Wheel { dy, .. } => .Send(.Wheel { by: dy }),
+            _ => .Take,
+        }
+    }
+}
+
+priv fn nothing(s: State, mut v: ui.View<Msg>, k: Look) {
+    v.col("nothing", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        let searching = !s.filter.value.trim().is_empty()
+        symbol(mut v, "i", if searching { "magnifyingglass" } else if s.problem.is_empty() { "folder" } else { "exclamationmark.triangle" }, 44.0, 34.0, k.faint)
+        let text = if searching { "Nothing has “${s.filter.value.trim()}” in its name" } else if !s.problem.is_empty() { s.problem.clone() } else if s.inside() { "This folder is empty" } else { "Nothing here yet" }
+        label(mut v, "t", text, 14.0, ui.FACE_SEMIBOLD, k.muted)
+        if !searching && s.problem.is_empty() { label(mut v, "h", if s.can_change() { "Drop files here to add them" } else { "Drop files here to pack them, or an archive to open it" }, 12.5, ui.FACE_REGULAR, k.faint) }
+    }
+    v.on_right_click(.Show { menu: .Row, x: 240.0, y: 200.0 })
+}
+
+priv fn fact(mut v: ui.View<Msg>, key: str, name: str, value: str, k: Look) {
+    if value.is_empty() { return }
+    v.row(key, ui.Box { gap: 10.0 }) { mut v =>
+        line(mut v, "n", name, .Fixed { pt: 74.0 }, 17.0, 12.0, ui.FACE_REGULAR, k.faint)
+        words(mut v, "v", value, 12.0, k.text)
+    }
+}
+
+priv fn wide_button(mut v: ui.View<Msg>, key: str, text: str, s: State, act: Act, k: Look) {
+    ui.kit.button(mut v, key, text, ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 7.0, fill: true, disabled: !s.can(act) }, k.theme, .Do { act })
+}
+
+/// What is known about the selection, or about the archive.
+priv fn details(s: State, mut v: ui.View<Msg>, k: Look) {
+    v.rect("side line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(k.line) }) })
+    let st = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.all(18.0), clip_children: true })
+    v.col("details", ui.Box { w: .Fixed { pt: INFO - 1.0 }, h: .Fill, gap: 12.0, style: st }) { mut v =>
+        if s.marks > 1 {
+            let size: u64 = 0
+            let packed: u64 = 0
+            for i in s.chosen() { if s.rows[i].size != arc.NONE { size += s.rows[i].size }; if s.rows[i].packed != arc.NONE { packed += s.rows[i].packed } }
+            symbol(mut v, "i", "doc.on.doc", 40.0, 32.0, k.muted)
+            words(mut v, "title", "${s.marks} items selected", 16.0, k.text)
+            fact(mut v, "size", "Size", "${arc.human(size)} (${exact(size)} bytes)", k)
+            if s.inside() && packed > 0 { fact(mut v, "packed", "Packed", arc.human(packed), k) }
+        } else if s.single() is .Some(i) { one_item(s, mut v, i, k) } else if s.inside() { about_archive(s, mut v, k) } else {
+            symbol(mut v, "i", "folder", 40.0, 32.0, k.folder)
+            words(mut v, "title", if s.folder.is_empty() { "This PC" } else { leaf(s.folder) }, 16.0, k.text)
+            fact(mut v, "n", "Contains", count(s.items.len(), "item", "items"), k)
+            words(mut v, "hint", "Open an archive to look inside, or select files and choose Create to pack them.", 12.5, k.muted)
+        }
+        v.spacer("push", .Fill, .Fill)
+        if s.inside() {
+            if s.marks > 0 { wide_button(mut v, "part", "Extract Selected…", s, .ExtractSelected, k) }
+        } else if s.own() {
+            if s.archives().is_empty() { wide_button(mut v, "pack", "Create Archive…", s, .Create, k) } else { wide_button(mut v, "beside", "Extract to New Folder", s, .ExtractFolder, k) }
+            wide_button(mut v, "sums", "Checksums", s, .Sums, k)
+        }
+    }
+}
+
+priv fn one_item(s: State, mut v: ui.View<Msg>, i: u64, k: Look) {
+    let r = s.rows[i]
+    v.row("big", ui.Box { h: .Fixed { pt: 40.0 } }) { mut v =>
+        if r.folder { symbol(mut v, "i", "folder", 40.0, 32.0, k.folder) } else { v.icon("f", if s.inside() { "a.${arc.extension(r.name)}" } else { r.path }, ui.Size { w: 40.0, h: 40.0 }, ui.IconSpec { kind: .File, pt_size: 40.0, tint: .Native }) }
+    }
+    words(mut v, "title", leaf(r.path), 16.0, k.text)
+    fact(mut v, "kind", "Type", r.kind, k)
+    if s.inside() && r.entry != arc.NONE {
+        let t = s.shelves[s.shelves.len() - 1].list.things[r.entry]
+        if !t.problem.is_empty() { note(mut v, "problem", "exclamationmark.triangle", sentence(t.problem), k.warn) }
+        if !r.folder {
+            fact(mut v, "size", "Size", if t.size == arc.NONE { "Known after unpacking" } else { "${arc.human(t.size)} (${exact(t.size)} bytes)" }, k)
+            if t.packed != arc.NONE && t.size != arc.NONE && t.size > 0 && t.packed > 0 { fact(mut v, "packed", "Packed", "${arc.human(t.packed)}, ${t.packed * 100 / t.size} %", k) }
+        }
+        fact(mut v, "method", "Method", t.method, k)
+        if !r.folder && t.crc is .Some(c) { fact(mut v, "crc", "CRC-32", arc.hex32(c), k) }
+        if t.locked { fact(mut v, "lock", "Protected", "With a password", k) }
+    } else if r.size != arc.NONE && r.size > 0 { fact(mut v, "size", if r.fixed { "Total" } else { "Size" }, "${arc.human(r.size)} (${exact(r.size)} bytes)", k) }
+    if r.fixed && r.packed != arc.NONE { fact(mut v, "free", "Free", arc.human(r.packed), k) }
+    fact(mut v, "time", "Modified", r.date, k)
+    if s.inside() { let up = above(r.path); if !up.is_empty() { fact(mut v, "where", "Folder", up, k) } }
+}
+
+priv fn about_archive(s: State, mut v: ui.View<Msg>, k: Look) {
+    let shelf = s.shelves[s.shelves.len() - 1]
+    let size: u64 = 0
+    let locked = false
+    for t in shelf.list.things {
+        if t.size != arc.NONE { size += t.size }
+        if t.locked { locked = true }
+    }
+    symbol(mut v, "i", "tray", 40.0, 32.0, k.accent)
+    words(mut v, "title", leaf(if shelf.entry.is_empty() { shelf.list.archive } else { shelf.entry }), 16.0, k.text)
+    fact(mut v, "format", "Format", shelf.list.format, k)
+    fact(mut v, "files", "Files", exact(files_in(shelf.list)), k)
+    fact(mut v, "size", "Unpacked", arc.human(size), k)
+    fact(mut v, "weight", "Archive", if size > 0 { "${arc.human(shelf.list.weight)}, ${shelf.list.weight * 100 / size} %" } else { arc.human(shelf.list.weight) }, k)
+    if locked { note(mut v, "lock", "lock", "Protected with a password", k.muted) }
+    if !shelf.list.can_change { note(mut v, "fixed", "info.circle", "This archive can be read and extracted, but not changed", k.muted) }
+    if !shelf.list.warnings.is_empty() { note(mut v, "warn", "exclamationmark.triangle", shelf.list.warnings[0], k.warn) }
+}
+
+pub fn progress_text(s: State) -> str {
+    let done = arc.human(if s.total > 0 { std.num.min(s.done, s.total) } else { s.done })
+    let of = if s.total > 0 { "$done of ${arc.human(s.total)}" } else { done }
+    if s.rate.is_empty() { of } else { "$of, ${s.rate}" }
+}
+
+/// How much is done, from 0 to 1.
+pub fn State.part(s: State) -> f32 { if s.total == 0 { 0.0 } else { std.num.min(s.done, s.total).to_f32() / s.total.to_f32() } }
+
+priv fn job_line(s: State, mut v: ui.View<Msg>, k: Look) {
+    rule(mut v, "job rule", k)
+    let st = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(14.0, 0.0) })
+    v.row("job", ui.Box { h: .Fixed { pt: JOB - 1.0 }, gap: 14.0, align: .Center, style: st }) { mut v =>
+        v.col("text", ui.Box { gap: 6.0 }) { mut v =>
+            v.row("line", ui.Box { gap: 10.0 }) { mut v =>
+                line(mut v, "t", if s.stopping { "Stopping…" } else { "${s.task}…" }, .Fill, 18.0, 13.0, ui.FACE_SEMIBOLD, k.text)
+                if s.done > 0 { line(mut v, "n", progress_text(s), .Fixed { pt: 260.0 }, 18.0, 12.0, ui.FACE_REGULAR, k.muted, .Right) }
+            }
+            ui.kit.progress_bar(mut v, "bar", s.part(), 0.0, k.theme)
+        }
+        ui.kit.button(mut v, "stop", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 7.0, disabled: s.stopping }, k.theme, .Do { act: .Stop })
+    }
+}
+
+priv fn status(s: State, mut v: ui.View<Msg>, k: Look) {
+    rule(mut v, "status rule", k)
+    let st = v.style(ui.Style { bg: .Some(k.panel), pad: ui.Insets.xy(14.0, 0.0) })
+    v.row("status", ui.Box { h: .Fixed { pt: STATUS - 1.0 }, gap: 8.0, align: .Center, style: st }) { mut v =>
+        if !s.toast.is_empty() {
+            symbol(mut v, "i", if s.bad { "exclamationmark.triangle" } else { "checkmark" }, 15.0, 12.0, if s.bad { k.bad } else { k.good })
+            line(mut v, "t", s.toast, .Fill, 17.0, 12.0, ui.FACE_REGULAR, if s.bad { k.bad } else { k.muted })
+        } else {
+            v.spacer("none", .Fill, .Fixed { pt: 1.0 })
+        }
+        let total: u64 = 0
+        for r in s.rows { if r.size != arc.NONE && !r.fixed { total += r.size } }
+        let all = count(s.rows.len(), "item", "items")
+        line(mut v, "n", if s.marks > 0 { "${s.marks} of $all selected" } else if total > 0 { "$all, ${arc.human(total)}" } else { all }, .Fixed { pt: 240.0 }, 17.0, 12.0, ui.FACE_REGULAR, k.muted, .Right)
+    }
+}
+
+// ---- Menus ----
+
+priv struct Choice { icon: str = "", text: str, keys: str = "", on: bool = true, danger: bool = false, chosen: bool = false, line: bool = false, msg: Msg = .None }
+
+priv fn item(s: State, icon: str, text: str, keys: str, act: Act) -> Choice { Choice { icon: icon.clone(), text: text.clone(), keys: keys.clone(), on: s.can(act), danger: act is .Delete, msg: .Do { act } } }
+
+priv fn between() -> Choice { Choice { text: "", line: true, on: false } }
+
+priv fn choices(s: State) -> Vec<Choice> {
+    match s.menu {
+        .None => [],
+        .Extract => [
+            item(s, "tray.and.arrow.down", "Extract To…", "Ctrl+E", .ExtractTo), item(s, "", "Extract Here", "", .ExtractHere), item(s, "", "Extract to New Folder", "", .ExtractFolder),
+            item(s, "", "Extract Here, in a Folder if Needed", "", .ExtractSmart), between(), item(s, "", "Extract Selected To…", "", .ExtractSelected), between(), item(s, "", "Extract Several Archives…", "", .Several),
+        ],
+        .More => {
+            let out = [item(s, "plus", "Create Archive…", "Ctrl+N", .Create), item(s, "", "Extract Several Archives…", "", .Several), item(s, "", "Close Archive", "", .CloseArchive), between()]
+            if s.inside() {
+                out.push(Choice { text: "Show Files of All Folders", chosen: s.flat, msg: .Do { act: .Flat } })
+                out.push(item(s, "", "Character Set of Names…", "", .Names))
+            } else { out.push(Choice { text: "Show Hidden Files", chosen: s.hidden, msg: .Do { act: .Hidden } }) }
+            out.push(Choice { text: "Show Details", keys: "Alt+Enter", chosen: s.info, msg: .Do { act: .Info } })
+            out.push(item(s, "", "Type a Path", "Ctrl+L", .TypePath))
+            out.push(item(s, "", "Refresh", "F5", .Refresh))
+            out.push(between())
+            out.push(item(s, "", "Checksums of Files", "", .Sums))
+            out.push(item(s, "gear", "Settings…", "", .Settings))
+            out.push(item(s, "info.circle", "About", "", .About))
+            out
+        },
+        .Row => if s.inside() {
+            let archive = s.single() is .Some(i) && is_archive(s.rows[i].name)
+            let out: Vec<Choice> = []
+            if s.marks > 0 {
+                out = [item(s, "", "Open", "Enter", .Open)]
+                if archive { out.push(item(s, "", "Open in Its Program", "Shift+Enter", .Program)) } else { out.push(item(s, "", "Open as Archive", "Ctrl+Enter", .OpenInside)) }
+                out.push(item(s, "", "Open With…", "", .OpenWith))
+                out.push(item(s, "square.and.pencil", "Edit in Text Editor", "F4", .Edit))
+                out.push(between())
+                out.push(item(s, "tray.and.arrow.down", "Extract Selected To…", "", .ExtractSelected))
+                out.push(between())
+                out.push(item(s, "pencil", "Rename…", "F2", .Rename))
+                out.push(item(s, "trash", "Delete…", "Del", .Delete))
+                out.push(between())
+            }
+            out.push(item(s, "plus", "Add Files…", "Ins", .AddFiles))
+            out.push(item(s, "", "Add Folder…", "", .AddFolder))
+            out.push(item(s, "", "Update from Folder…", "", .Update))
+            out
+        } else {
+            let out: Vec<Choice> = []
+            if s.marks > 0 {
+                out.push(item(s, "", "Open", "Enter", .Open))
+                if s.single() is .Some(i) && !s.rows[i].folder {
+                    if is_archive(s.rows[i].name) { out.push(item(s, "", "Open in Its Program", "Shift+Enter", .Program)) } else { out.push(item(s, "", "Open as Archive", "Ctrl+Enter", .OpenInside)) }
+                    out.push(item(s, "", "Open With…", "", .OpenWith))
+                    out.push(item(s, "square.and.pencil", "Edit in Text Editor", "F4", .Edit))
+                }
+                out.push(between())
+                if !s.archives().is_empty() {
+                    out.push(item(s, "tray.and.arrow.down", "Extract To…", "Ctrl+E", .ExtractTo))
+                    out.push(item(s, "", "Extract Here", "", .ExtractHere))
+                    out.push(item(s, "", "Extract to New Folder", "", .ExtractFolder))
+                    out.push(item(s, "checkmark.circle", "Test", "Ctrl+T", .Test))
+                    out.push(between())
+                }
+                out.push(item(s, "plus", "Create Archive…", "Ctrl+N", .Create))
+                out.push(item(s, "", "Checksums", "", .Sums))
+                out.push(between())
+                out.push(item(s, "doc.on.doc", "Copy", "Ctrl+C", .Copy))
+                out.push(item(s, "pencil", "Rename…", "F2", .Rename))
+                out.push(item(s, "trash", "Move to Recycle Bin…", "Del", .Delete))
+                out.push(between())
+            }
+            out.push(item(s, "folder", "New Folder…", "F7", .NewFolder))
+            out.push(item(s, "", "Show in Explorer", "", .Reveal))
+            out.push(item(s, "", "Refresh", "F5", .Refresh))
+            out
+        },
+        .Format => numbered(s.menu, s.formats().map({ f => f.label() }), place(s.formats(), s.plan.format)),
+        .Dictionary => numbered(s.menu, s.dictionaries().map({ d => dictionary_name(d) }), place_of(s.dictionaries(), s.plan.dictionary)),
+        .Threads => numbered(s.menu, s.thread_choices().map({ n => thread_name(n) }), place_of(s.thread_choices(), s.plan.threads)),
+        .Part => {
+            let names: Vec<str> = []
+            let at: u64 = 99
+            for i in 0..6 { names.push(PARTS[i].0.clone()); if PARTS[i].1 == s.plan.part { at = i } }
+            numbered(s.menu, names, at)
+        },
+        .Names => {
+            let names: Vec<str> = []
+            for (name, _) in PAGES { names.push(name.clone()) }
+            numbered(s.menu, names, 99)
+        },
+    }
+}
+
+priv fn place_of(all: Vec<u64>, n: u64) -> u64 {
+    for i in 0..all.len() { if all[i] == n { return i } }
+    0
+}
+
+pub fn dictionary_name(d: u64) -> str { if d == 0 { "Automatic" } else { "$d MB" } }
+pub fn thread_name(n: u64) -> str { if n == 0 { "All" } else { "$n" } }
+
+priv fn numbered(menu: Menu, names: Vec<str>, chosen: u64) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for i in 0..names.len() { out.push(Choice { text: names[i].clone(), chosen: i == chosen, msg: .Choice { menu, at: i } }) }
+    out
+}
+
+priv fn popup(s: State, mut v: ui.View<Msg>, k: Look) {
+    let all = choices(s)
+    if all.is_empty() { return }
+    let w: f32 = if s.menu is .Row | .More | .Extract { 290.0 } else { 240.0 }
+    let h: f32 = 12.0
+    for c in all { h += if c.line { 9.0 } else { 30.0 } }
+    // It stays in the window.
+    let x = std.num.max(std.num.min(s.menu_x, s.width - w - 8.0), 8.0)
+    let y = std.num.max(std.num.min(s.menu_y, s.height - h - 8.0), 8.0)
+    let cover = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack("popup", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v =>
+        v.rect("away", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_input_masked(ui.InputMask.of(.Down)) { move e => if e.kind is .Down { .. } { .Send(.Close) } else { .Pass } }
+        v.key(.Escape, ui.Mods {}, .Close)
+        v.row("across", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("left", .Fixed { pt: x }, .Fixed { pt: 1.0 })
+            v.col("down", ui.Box { w: .Fixed { pt: w }, h: .Fill }) { mut v =>
+                v.spacer("top", .Fixed { pt: 1.0 }, .Fixed { pt: y })
+                let st = v.style(ui.Style { bg: .Some(k.panel), border: .Some(k.line), border_w: 1.0, radius: 9.0, pad: ui.Insets.all(6.0), shadow_blur: 22.0, shadow_dy: 8.0, shadow_alpha: 0.32, overlay: true, blocks_input: true })
+                v.col("menu", ui.Box { w: .Fixed { pt: w }, h: .Hug, style: st }) { mut v =>
+                    for i in 0..all.len() {
+                        if all[i].line { v.row_ix(i, ui.Box { h: .Fixed { pt: 9.0 }, align: .Center }) { mut v => rule(mut v, "r", k) } } else { menu_row(mut v, i, all[i], k) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn menu_row(mut v: ui.View<Msg>, i: u64, c: Choice, k: Look) {
+    let ink = if !c.on { k.faint } else if c.danger { k.bad } else { k.text }
+    let st = v.style(ui.Style { hover_bg: if c.on { .Some(k.raised) } else { .None }, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), opacity: if c.on { 1.0 } else { 0.6 } })
+    v.row_ix(i, ui.Box { h: .Fixed { pt: 30.0 }, gap: 9.0, align: .Center, style: st }) { mut v =>
+        if c.chosen { symbol(mut v, "i", "checkmark", 16.0, 12.0, k.accent) } else if !c.icon.is_empty() { symbol(mut v, "i", c.icon, 16.0, 14.0, if c.danger { ink } else { k.muted }) } else { v.spacer("i", .Fixed { pt: 16.0 }, .Fixed { pt: 1.0 }) }
+        line(mut v, "t", c.text, .Fill, 19.0, 13.0, ui.FACE_REGULAR, ink)
+        if !c.keys.is_empty() { label(mut v, "k", c.keys, 11.5, ui.FACE_REGULAR, k.faint) }
+    }
+    if c.on { v.on_click(c.msg.clone()) }
+    v.describe_label(c.text)
+}

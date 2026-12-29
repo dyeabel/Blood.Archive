@@ -1,0 +1,43 @@
+namespace arc
+
+priv fn refused(raw: str) -> Option<BadName> {
+    try { let _ = safe_name(raw)?; .None } catch { e => .Some(e) }
+}
+
+test "ordinary names are kept, separators are unified" {
+    assert safe_name("a.txt")? == "a.txt"
+    assert safe_name("dir/sub/")? == "dir/sub"
+    assert safe_name("./dir//a.txt")? == "dir/a.txt"
+    assert safe_name("dir\\a.txt")? == "dir/a.txt"
+    assert safe_name("žluťoučký kůň/..a")? == "žluťoučký kůň/..a"
+    assert safe_name("console.log")? == "console.log"
+    assert safe_name("com10")? == "com10"
+    assert safe_name("com0")? == "com0"
+    assert safe_name("-rf")? == "-rf"
+}
+
+test "names that lead out of the folder are refused" {
+    for raw in ["..", "../a", "a/../../b", "a\\..\\..\\b", "a/.."] {
+        assert refused(raw) is .Some(.Parent)
+    }
+    for raw in ["/a", "\\a", "//server/share/a", "\\\\?\\C:\\a"] {
+        assert refused(raw) is .Some(.Absolute)
+    }
+    for raw in ["C:/a", "c:a", "C:"] { assert refused(raw) is .Some(.Absolute) }
+    for raw in ["", ".", "./"] { assert refused(raw) is .Some(.Empty) }
+}
+
+test "names that Windows cannot store are changed" {
+    for (raw, stored) in [
+        ("a.txt:hidden", "a.txt_hidden"), ("a\nb", "a_b"), ("a?", "a_"), ("a|b", "a_b"), ("a.", "a"), ("a ", "a"), ("dir./a", "dir/a"), ("...", "_"),
+        ("nul", "_nul"), ("nul.txt", "_nul.txt"), ("x/Aux.c", "x/_Aux.c"), ("COM¹", "_COM¹"), ("con .txt", "_con .txt"), ("CONIN$$", "_CONIN$$"), ("auxiliary.c", "auxiliary.c"),
+    ] {
+        assert safe_name(raw)? == stored
+    }
+}
+
+test "control characters do not reach the terminal" {
+    assert printable("a\u{1b}[31mb") == "a?[31mb"
+    assert printable("a\u{9b}b\u{7f}") == "a?b?"
+    assert printable("kůň\u{a0}") == "kůň\u{a0}"
+}

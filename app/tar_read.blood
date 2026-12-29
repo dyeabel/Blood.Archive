@@ -1,0 +1,239 @@
+/// TAR, plain or inside a compressed stream: headers of 512 bytes, each followed by the data of its file.
+namespace arc
+
+/// Long names and other notes may not be larger than this.
+priv const MAX_NOTE: u64 = 16_777_216
+
+/// Goes through a TAR from its start to its end.
+pub struct TarWalk {
+    pub r: Reader
+    /// Zeros that fill the last block of the current file.
+    pad: u64 = 0
+    pos: u64 = 0
+    plain: bool
+    block: std.bytes.Bytes
+    /// For changes: the headers of the current entry as they are, and its notes without the names.
+    pub keep: bool = false
+    pub raw: std.bytes.Bytes
+    pub notes: Vec<u8>
+}
+
+/// What notes say about the next file, or about all that follow.
+priv struct Notes { path: Option<str> = .None, target: Option<str> = .None, size: Option<u64> = .None, time: Option<i64> = .None, sparse: bool = false }
+
+pub fn TarWalk.open(d: Disk, f: Format) -> TarWalk fails { Failed } {
+    let w = TarWalk { r: Reader.in_stream(), plain: f is .Tar, block: std.bytes.Bytes.new(), raw: std.bytes.Bytes.new(), notes: [] }
+    w.r.src.open(f.outer() ?? .Stored, Feed.plain(0, d.size()), if f is .Tar { d.size() } else { NONE }, NO_PROPS)?
+    w
+}
+
+pub fn tar_entries(d: Disk, f: Format) -> Vec<Entry> needs { Watch, std.sys.Fs } fails { Failed } {
+    let w = TarWalk.open(d, f)?
+    let out: Vec<Entry> = []
+    while w.next(d)? is .Some(e) { out.push(e) }
+    out
+}
+
+/// The sum of the header with spaces in the place of the sum itself; old programs summed signed bytes.
+pub fn tar_sum(b: [u8]) -> bool {
+    let sum: u64 = 0
+    let high: u64 = 0
+    for i in 0..512 {
+        let v = if i >= 148 && i < 156 { 32u8 } else { b[i] }
+        sum += v.to_u64()
+        if v >= 128 { high += 256 }
+    }
+    let .Some(want) = tar_number(b[148..156]) else { return false }
+    want > 256 && (want == sum || want + high == sum)
+}
+
+/// Octal digits, or a binary number when the first bit is set.
+priv fn tar_number(b: [u8]) -> Option<u64> {
+    let v: u64 = 0
+    if b[0] & 0x80 != 0 {
+        if b[0] != 0x80 { return .None }
+        for i in 1..b.len() {
+            if v >> 56 != 0 { return .None }
+            v = v << 8 | b[i].to_u64()
+        }
+        return .Some(v)
+    }
+    let seen = false
+    for c in b {
+        if c >= '0' && c <= '7' {
+            if v >> 61 != 0 { return .None }
+            v = v << 3 | (c - '0').to_u64()
+            seen = true
+        } else if c == 0 || (c == ' ' && seen) {
+            break
+        } else if c != ' ' {
+            return .None
+        }
+    }
+    .Some(v)
+}
+
+priv fn bad_tar() -> Failed { Failed { message: "the archive is damaged or is not a TAR" } }
+
+priv fn until_zero(b: [u8]) -> str {
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(b[0..n])
+}
+
+/// The next file, folder or link; its data is read from `r`. `.None` at the end.
+pub fn TarWalk.next(mut w: TarWalk, d: Disk) -> Option<Entry> needs { Watch, std.sys.Fs } fails { Failed } {
+    let one = Notes {}
+    let all = Notes {}
+    let fresh = true
+    while true {
+        let rest = w.r.left + w.pad
+        w.r.src.skip(d, rest)?
+        w.r.left = 0
+        w.pad = 0
+        w.pos += rest
+        if w.r.src.take(d, 512, mut w.block)? < 512 { fail ends_early() }
+        if fresh {
+            w.raw.clear()
+            w.notes.clear()
+            fresh = false
+        }
+        if w.keep { w.raw.push_bytes(w.block) }
+        w.pos += 512
+        let b = w.block.view_of()
+        if b[0] == 0 && only_zeros(b) {
+            w.finish(d)?
+            return .None
+        }
+        if !tar_sum(b) { fail bad_tar() }
+        let .Some(size) = tar_number(b[124..136]) else { fail bad_tar() }
+        let kind = b[156]
+        if kind is 'L' | 'K' | 'x' | 'g' {
+            if size > MAX_NOTE { fail bad_tar() }
+            let note = std.bytes.Bytes.new()
+            let full = (size + 511) & ~511u64
+            if w.r.src.take(d, full, mut note)? < full { fail ends_early() }
+            w.pos += full
+            let n = note.view_of()[0..size]
+            if w.keep { w.raw.push_bytes(note) }
+            match kind {
+                'L' => { one.path = .Some(until_zero(n)) },
+                'K' => { one.target = .Some(until_zero(n)) },
+                'x' => one.read(n, mut w.notes)?,
+                _ => all.read(n, mut w.notes)?,
+            }
+            continue
+        }
+        let name = until_zero(b[0..100])
+        // The old GNU format has other things where POSIX keeps the start of a long name.
+        if b[257] == 'u' && b[262] == 0 && b[345] != 0 { name = "${until_zero(b[345..500])}/$name" }
+        let e = Entry { name: one.path ?? all.path ?? name, target: one.target ?? all.target ?? until_zero(b[157..257]) }
+        e.attributes = match tar_number(b[100..108]) { .Some(m) => .Some((m & 0o7777).to_u32()), .None => .None }
+        let seconds = tar_number(b[136..148])
+        e.modified = match (one.time, all.time) {
+            (.Some(ns), _) | (.None, .Some(ns)) => .Some(std.time.Timestamp { ns }),
+            _ => if seconds is .Some(s) && s < 9_000_000_000 { .Some(std.time.Timestamp { ns: s.to_i64() * 1_000_000_000 }) } else { .None },
+        }
+        size = one.size ?? all.size ?? size
+        match kind {
+            '0' | 0 | '7' => { e.folder = e.name.ends_with("/") },
+            '5' => { e.folder = true },
+            '1' => { e.link = true; e.hard = true },
+            '2' => { e.link = true },
+            'S' => { e.problem = "sparse files are not supported" },
+            _ => { e.problem = "it is a special file" },
+        }
+        if one.sparse { e.problem = "sparse files are not supported" }
+        // Only files have data.
+        if e.folder || e.link || kind is '3' | '4' | '6' { size = 0 }
+        if size > std.u64.MAX - w.pos - 512 { fail bad_tar() }
+        e.size = size
+        e.packed = size
+        e.offset = w.pos
+        if w.plain { e.at = w.pos } else { e.stream = 0 }
+        w.r.left = size
+        w.pad = (512 - size % 512) % 512
+        return .Some(e)
+    }
+    .None
+}
+
+pub fn only_zeros(b: [u8]) -> bool {
+    for v in b { if v != 0 { return false } }
+    true
+}
+
+/// Records of "length key=value".
+priv fn Notes.read(mut n: Notes, b: [u8], mut others: Vec<u8>) fails { Failed } {
+    let at: u64 = 0
+    while at < b.len() && b[at] != 0 {
+        let len: u64 = 0
+        let k = at
+        while k < b.len() && b[k] >= '0' && b[k] <= '9' && len < MAX_NOTE {
+            len = len * 10 + (b[k] - '0').to_u64()
+            k += 1
+        }
+        if k >= b.len() || b[k] != ' ' || len < k - at + 3 || len > b.len() - at || b[at + len - 1] != '\n' { fail bad_tar() }
+        let end = at + len - 1
+        let from = k + 1
+        while k < end && b[k] != '=' { k += 1 }
+        if k == end { fail bad_tar() }
+        let key = std.text.from_utf8_lossy(b[from..k])
+        let value = std.text.from_utf8_lossy(b[k + 1..end])
+        if key != "path" && key != "linkpath" { others.push_bytes(b[at..at + len]) }
+        at += len
+        match key {
+            "path" => { n.path = .Some(value.clone()) },
+            "linkpath" => { n.target = .Some(value.clone()) },
+            "size" => { n.size = .Some(digits(value) ?? fail bad_tar()) },
+            "mtime" => { n.time = pax_time(value) },
+            _ => { if key.starts_with("GNU.sparse") { n.sparse = true } },
+        }
+    }
+}
+
+priv fn digits(text: str) -> Option<u64> {
+    let v: u64 = 0
+    for c in std.bytes.of_str(text) {
+        if c < '0' || c > '9' || v > 900_000_000_000_000_000 { return .None }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    .Some(v)
+}
+
+priv fn pax_time(text: str) -> Option<i64> {
+    let b = std.bytes.of_str(text)
+    let back = b.len() > 0 && b[0] == '-'
+    let whole: i64 = 0
+    let part: i64 = 0
+    let digits: u64 = 0
+    let dot = false
+    let first: u64 = if back { 1 } else { 0 }
+    for i in first..b.len() {
+        if b[i] == '.' && !dot { dot = true; continue }
+        if b[i] < '0' || b[i] > '9' { return .None }
+        let v = (b[i] - '0').to_i64()
+        if !dot {
+            whole = whole * 10 + v
+            if whole > 9_000_000_000 { return .None }
+        } else if digits < 9 {
+            part = part * 10 + v
+            digits += 1
+        }
+    }
+    while digits < 9 { part *= 10; digits += 1 }
+    let ns = whole * 1_000_000_000 + part
+    .Some(if back { -ns } else { ns })
+}
+
+/// Only zeros may follow the end, and the checksum of a compressed stream comes after them.
+priv fn TarWalk.finish(mut w: TarWalk, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    while w.r.src.left() > 0 {
+        if w.r.src.piece().is_empty() { w.r.src.next(d)? }
+        let n = w.r.src.piece().len()
+        if n == 0 { break }
+        if !only_zeros(w.r.src.piece()) { fail Failed { message: "data after the end of the archive" } }
+        w.r.src.used(n)
+    }
+    w.r.src.finish(d)?
+}

@@ -1,0 +1,127 @@
+/// What the readers of disk images and installers have in common. Every number in such a file may be wrong, so
+/// everything outside of the data is an error that is told, never a crash.
+namespace arc
+
+/// Damaged or hostile data must not grow lists without end.
+priv const MOST_ENTRIES: u64 = 4_000_000
+/// All paths together: the name of a folder is stored once, but it is in every path below it.
+priv const MOST_PATHS: u64 = 268_435_456
+pub const MOST_DEPTH: u64 = 128
+/// The largest folder of an image.
+pub const MOST_FOLDER: u64 = 268_435_456
+
+pub fn Index.add(mut x: Index, move e: Entry) fails { Failed } {
+    x.path_bytes += e.name.len()
+    if x.entries.len() >= MOST_ENTRIES || x.path_bytes > MOST_PATHS { fail bad("the image has too many files") }
+    x.entries.push(move e)
+}
+
+pub fn bad(what: str) -> Failed { Failed { message: what.clone() } }
+
+/// `len` bytes of `b`, or an error when they are not there.
+pub fn cut(b: [u8], at: u64, len: u64) -> [u8] from { b } fails { Failed } {
+    if at > b.len() || len > b.len() - at { fail bad("a structure is cut short") }
+    b[at..at + len]
+}
+
+pub fn n16(b: [u8], at: u64) -> u64 fails { Failed } { u16_at(cut(b, at, 2)?, 0) }
+pub fn n32(b: [u8], at: u64) -> u64 fails { Failed } { u32_at(cut(b, at, 4)?, 0) }
+pub fn n64(b: [u8], at: u64) -> u64 fails { Failed } { u64_at(cut(b, at, 8)?, 0) }
+pub fn n8(b: [u8], at: u64) -> u64 fails { Failed } { cut(b, at, 1)?[0].to_u64() }
+
+/// Sums and products of numbers out of a file.
+pub fn plus(a: u64, b: u64) -> u64 fails { Failed } {
+    if a > std.u64.MAX - b { fail bad("an address is out of range") }
+    a + b
+}
+
+pub fn product(a: u64, b: u64) -> u64 fails { Failed } {
+    if b != 0 && a > std.u64.MAX / b { fail bad("an address is out of range") }
+    a * b
+}
+
+pub fn joined(dir: str, name: str) -> str {
+    // A slash in a name would make folders out of it.
+    let one = name.replace("/", "_").replace("\\", "_")
+    if dir.is_empty() { one } else { "$dir/$one" }
+}
+
+pub fn utf16_be(b: [u8]) -> str {
+    let w: Vec<u16> = []
+    for i in 0..b.len() / 2 { w.push(b[2 * i].to_u16() << 8 | b[2 * i + 1].to_u16()) }
+    from_utf16(w)
+}
+
+pub fn utf16_le(b: [u8]) -> str {
+    let w: Vec<u16> = []
+    for i in 0..b.len() / 2 { w.push(b[2 * i + 1].to_u16() << 8 | b[2 * i].to_u16()) }
+    from_utf16(w)
+}
+
+/// A date and time with minutes east of Greenwich.
+pub fn zoned_time(year: i64, month: u64, day: u64, h: u64, m: u64, s: u64, zone: i64) -> Option<std.time.Timestamp> {
+    if year < 1601 || year > 2200 || month > 12 || day > 31 || h > 23 || m > 59 || s > 60 { return .None }
+    let .Some(mo) = std.time.Month.check(month.to_u8()) else { return .None }
+    let .Some(da) = std.time.Day.check(day.to_u8()) else { return .None }
+    let date = std.time.date(year.to_i32(), mo, da) catch { _ => return .None }
+    let seconds = std.time.days_from_civil(date) * 86_400 + (h * 3600 + m * 60 + s).to_i64() - zone * 60
+    .Some(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+}
+
+pub fn signed8(v: u64) -> i64 { if v >= 128 { v.to_i64() - 256 } else { v.to_i64() } }
+
+// Data in several places of the file, as (where, how long). `NONE` stands for zeros that are not stored.
+
+/// `len` bytes from `from` on.
+pub fn part_of_parts(parts: Vec<(u64, u64)>, from: u64, len: u64) -> Vec<(u64, u64)> fails { Failed } {
+    let out: Vec<(u64, u64)> = []
+    let skip = from
+    let left = len
+    for (at, size) in parts {
+        if left == 0 { break }
+        if skip >= size { skip -= size; continue }
+        let n = std.num.min(size - skip, left)
+        out.push((if at == NONE { NONE } else { plus(at, skip)? }, n))
+        left -= n
+        skip = 0
+    }
+    if left > 0 { fail bad("an address leads out of its place") }
+    out
+}
+
+pub fn parts_size(parts: Vec<(u64, u64)>) -> u64 {
+    let n: u64 = 0
+    for p in parts { n = std.num.min(n + std.num.min(p.1, 1u64 << 60), 1u64 << 61) }
+    n
+}
+
+/// All of it, for the lists of an image.
+pub fn read_parts(d: Disk, parts: Vec<(u64, u64)>) -> Vec<u8> needs { Watch, std.sys.Fs } fails { Failed } {
+    if parts_size(parts) > 1u64 << 30 { fail bad("a list is too large") }
+    let out = std.bytes.Bytes.new()
+    for (at, len) in parts {
+        if at == NONE {
+            out.resize(out.len() + len, 0)
+        } else if at > d.size() || len > d.size() - at || d.read(at, len, mut out)? < len {
+            fail bad("the image is cut short")
+        }
+    }
+    let v: Vec<u8> = []
+    v.push_bytes(out)
+    v
+}
+
+pub fn read_place(d: Disk, at: u64, len: u64) -> Vec<u8> needs { Watch, std.sys.Fs } fails { Failed } { read_parts(d, [(at, len)])? }
+
+/// Joins places that touch.
+pub fn push_place(mut parts: Vec<(u64, u64)>, at: u64, len: u64) {
+    let k = parts.len()
+    if k > 0 {
+        let (a, l) = parts[k - 1]
+        if a != NONE && at != NONE && a + l == at {
+            parts[k - 1] = (a, l + len)
+            return
+        }
+    }
+    parts.push((at, len))
+}

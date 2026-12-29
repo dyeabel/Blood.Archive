@@ -1,0 +1,150 @@
+/// Names in old ZIPs. Without the mark of UTF-8, a name is a row of bytes in the code page of the computer that made
+/// the archive, and the archive does not say which one that was.
+namespace arc
+
+@derive(Copy, Eq, Show)
+pub enum Names { Auto, Utf8, Page { number: u32 } }
+
+/// `852`, `cp852`, `windows-1250`, `shift-jis` and so on.
+pub fn Names.parse(text: str) -> Option<Names> {
+    let t = std.text.ascii_lower_str(text).replace("-", "").replace("_", "").replace(" ", "")
+    if t == "auto" { return .Some(.Auto) }
+    if t == "utf8" { return .Some(.Utf8) }
+    for (name, number) in PAGES {
+        if t == name || t == "$number" || t == "cp$number" || t == "windows$number" { return .Some(.Page { number }) }
+    }
+    .None
+}
+
+pub const PAGES: [(str, u32); 12] = [
+    ("ibm437", 437), ("ibm850", 850), ("latin2", 852), ("cyrillic", 866), ("centraleurope", 1250), ("cp1251", 1251), ("western", 1252),
+    ("shiftjis", 932), ("gbk", 936), ("euckr", 949), ("big5", 950), ("gb2312", 936),
+]
+
+/// The names of an archive; `true` marks one that says it is UTF-8.
+pub fn decode_names(names: Vec<(Vec<u8>, bool)>, how: Names) -> Vec<str> needs { Host } {
+    let page: u32 = match how { .Page { number } => number, .Utf8 => 65_001, .Auto => guess(names) }
+    let out: Vec<str> = []
+    for (raw, utf8) in names {
+        let plain = raw.all({ c => c < 0x80 })
+        let text = as_text(raw)
+        if text is .Some(t) && (utf8 || plain) { out.push(t) } else if utf8 { out.push(std.text.from_utf8_lossy(raw)) } else { out.push(Host.decode(page, raw)) }
+    }
+    out
+}
+
+priv fn as_text(raw: Vec<u8>) -> Option<str> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(raw)
+    match try b.to_str() { .Ok(t) => .Some(t.clone()), .Err(_) => .None }
+}
+
+/// The code page in which the names look most like words.
+priv fn guess(names: Vec<(Vec<u8>, bool)>) -> u32 needs { Host } {
+    let open: Vec<Vec<u8>> = []
+    let utf8 = true
+    for (raw, marked) in names {
+        if marked || raw.all({ c => c < 0x80 }) { continue }
+        match as_text(raw) { .Some(t) if !by_chance(t) => (), _ => { utf8 = false } }
+        open.push(raw.clone())
+    }
+    if utf8 { return 65_001 }
+    let central = Host.central()
+    // The first of equally good ones wins; ZIP was made with 437 in mind.
+    let pages: [u32; 6] = if central { [852, 437, 850, 1250, 1252, 866] } else { [437, 852, 850, 1250, 1252, 866] }
+    let best: u32 = 437
+    let most: i64 = std.i64.MIN
+    for p in pages {
+        let sum: i64 = 0
+        for raw in open { sum += score(Host.decode(p, raw), central) }
+        if sum > most { most = sum; best = p }
+    }
+    best
+}
+
+/// Two accented letters of a DOS code page can form one valid UTF-8 letter of a far-away script.
+/// Real words of such scripts have more than one letter in a row.
+priv fn by_chance(text: str) -> bool {
+    let c = letters(text)
+    let found = false
+    for i in 0..c.len() {
+        if c[i] < 128 { continue }
+        let alone = !(i > 0 && latin(c[i - 1])) && !(i + 1 < c.len() && latin(c[i + 1]))
+        if c[i] < 0x590 || c[i] >= 0x800 || alone { return false }
+        found = true
+    }
+    found
+}
+
+priv fn latin(x: u32) -> bool { (x >= 65 && x <= 90) || (x >= 97 && x <= 122) }
+
+priv fn cyrillic(x: u32) -> bool { x >= 0x400 && x < 0x460 }
+
+priv const CENTRAL: str = "čďěňřšťůžľĺŕąćęłńśźż"
+/// Letters of one language only, which other bytes often turn into.
+priv const RARE: str = "őűđățșţşß"
+priv const WESTERN: str = "àèêìïòùûñåæøãõ"
+priv const COMMON: str = "áéíóúýäöüôâîëç"
+
+priv fn holds(set: str, c: u32) -> bool {
+    for x in set.chars() { let v: u32 = x; if v == c { return true } }
+    false
+}
+
+priv fn letters(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in text.chars() {
+        let v: u32 = x
+        out.push(v)
+    }
+    out
+}
+
+priv fn score(text: str, central: bool) -> i64 {
+    let up = letters(text)
+    let low = letters(std.text.lower(text))
+    if low.len() != up.len() { low = up.clone() }
+    let sum: i64 = 0
+    for i in 0..up.len() {
+        let c = up[i]
+        if c < 128 { continue }
+        let l = low[i]
+        // A small letter in front of a capital one hardly ever happens.
+        let small_before = i > 0 && (up[i - 1] >= 97 && up[i - 1] <= 122 || up[i - 1] > 127 && up[i - 1] == low[i - 1] && is_letter(up[i - 1]))
+        sum += if c != l && small_before {
+            -3
+        } else if cyrillic(c) {
+            if (i > 0 && cyrillic(up[i - 1])) || (i + 1 < up.len() && cyrillic(up[i + 1])) { 2 } else { -3 }
+        } else if holds(CENTRAL, l) {
+            if central { 4 } else { 3 }
+        } else if holds(COMMON, l) {
+            4
+        } else if holds(RARE, l) {
+            2
+        } else if holds(WESTERN, l) {
+            if central { 2 } else { 3 }
+        } else if is_letter(c) {
+            -1
+        } else {
+            -4
+        }
+    }
+    sum
+}
+
+priv fn is_letter(c: u32) -> bool { (c >= 0xc0 && c != 0xd7 && c != 0xf7 && c < 0x250) || (c >= 0x370 && c < 0x2000) || c == 0xaa || c == 0xb5 || c == 0xba }
+
+test "names in old code pages are recognized" {
+    provide { Kernel, Host.Windows } {
+        // "Příliš žluťoučký kůň.txt" and "Договор.doc".
+        let czech852: Vec<u8> = [0x50, 0xfd, 0xa1, 0x6c, 0x69, 0xe7, 0x20, 0xa7, 0x6c, 0x75, 0x9c, 0x6f, 0x75, 0x9f, 0x6b, 0xec, 0x20, 0x6b, 0x85, 0xe5]
+        let czech1250: Vec<u8> = [0x50, 0xf8, 0xed, 0x6c, 0x69, 0x9a, 0x20, 0x9e, 0x6c, 0x75, 0x9d, 0x6f, 0x75, 0xe8, 0x6b, 0xfd, 0x20, 0x6b, 0xf9, 0xf2]
+        let russian: Vec<u8> = [0x84, 0xae, 0xa3, 0xae, 0xa2, 0xae, 0xe0, 0x2e, 0x64, 0x6f, 0x63]
+        assert decode_names([(czech852, false)], .Auto)[0] == "Příliš žluťoučký kůň"
+        assert decode_names([(czech1250, false)], .Auto)[0] == "Příliš žluťoučký kůň"
+        assert decode_names([(russian, false)], .Auto)[0] == "Договор.doc"
+        let utf8: Vec<u8> = []
+        utf8.push_str("žluťoučký")
+        assert decode_names([(utf8, false)], .Auto)[0] == "žluťoučký"
+    }
+}

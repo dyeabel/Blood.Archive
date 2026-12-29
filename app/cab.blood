@@ -1,0 +1,163 @@
+/// Windows cabinets, alone or in sets where files go on in the next one.
+namespace arc
+
+/// The start of a cabinet; `parts` is where the cabinet lies.
+pub struct CabHead {
+    pub parts: Vec<(u64, u64)>
+    data: Vec<u8>
+    folders_at: u64
+    folder_reserved: u64
+    reserved: u64
+    pub previous: str
+    pub next: str
+}
+
+/// A file as the cabinet lists it.
+pub struct CabFile { pub name: str, pub size: u64, pub modified: Option<std.time.Timestamp>, pub folder: u64, pub offset: u64 }
+
+priv const IN_PREVIOUS: u64 = 0xfffd
+priv const IN_NEXT: u64 = 0xfffe
+priv const IN_BOTH: u64 = 0xffff
+
+pub fn is_cab(b: [u8]) -> bool { b.len() >= 8 && b[0] == 'M' && b[1] == 'S' && b[2] == 'C' && b[3] == 'F' && u32_at(b, 4) == 0 }
+
+/// A string that ends with a zero.
+priv fn cab_text(b: [u8], mut at: u64) -> Vec<u8> fails { Failed } {
+    let out: Vec<u8> = []
+    while true {
+        let c = n8(b, at)?
+        at += 1
+        if c == 0 { return out }
+        out.push_byte(c.to_u8())
+    }
+    out
+}
+
+pub fn cab_head(d: Disk, parts: Vec<(u64, u64)>) -> CabHead needs { Watch, std.sys.Fs } fails { Failed } {
+    // The names of the neighbours are at most 256 bytes long, reserved space 60000.
+    let b = read_parts(d, part_of_parts(parts, 0, std.num.min(parts_size(parts), 65_536))?)?
+    if !is_cab(b) { fail bad("this is not a cabinet") }
+    let flags = n16(b, 30)?
+    let h = CabHead { parts: parts.clone(), data: [], folders_at: 36, folder_reserved: 0, reserved: 0, previous: "", next: "" }
+    if flags & 4 != 0 {
+        h.folder_reserved = n8(b, 38)?
+        h.reserved = n8(b, 39)?
+        h.folders_at = 40 + n16(b, 36)?
+    }
+    let at = h.folders_at
+    if flags & 1 != 0 {
+        h.previous = std.text.from_utf8_lossy(cab_text(b, mut at)?)
+        let _ = cab_text(b, mut at)?
+    }
+    if flags & 2 != 0 {
+        h.next = std.text.from_utf8_lossy(cab_text(b, mut at)?)
+        let _ = cab_text(b, mut at)?
+    }
+    h.folders_at = at
+    h.data = b
+    h
+}
+
+/// Adds the folders of one set of cabinets, in their order, to `folders`, and gives its files.
+pub fn cab_set(d: Disk, heads: Vec<CabHead>, mut folders: Vec<CabFolder>, how: Names) -> Vec<CabFile> needs { Host, Watch, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let out: Vec<CabFile> = []
+    let raws: Vec<(Vec<u8>, bool)> = []
+    let set_start = folders.len()
+    for h in heads {
+        let size = parts_size(h.parts)
+        let folder_count = n16(h.data, 26)?
+        let file_count = n16(h.data, 28)?
+        let files_at = n32(h.data, 16)?
+        if files_at > size { fail ends_early() }
+        let files = read_parts(d, part_of_parts(h.parts, files_at, std.num.min(size - files_at, file_count * 273))?)?
+        let folder_len = 8 + h.folder_reserved
+        let list = read_parts(d, part_of_parts(h.parts, h.folders_at, folder_count * folder_len)?)?
+        // The first folder can be the rest of the last one of the cabinet before.
+        let continued = false
+        let at: u64 = 0
+        for _ in 0..file_count {
+            let f = n16(files, at + 8)?
+            if f == IN_PREVIOUS || f == IN_BOTH { continued = true }
+            at += 16
+            let _ = cab_text(files, mut at)?
+        }
+        let base = folders.len()
+        if continued {
+            if base == set_start { fail bad("a cabinet before this one is missing") }
+            base -= 1
+        }
+        for i in 0..folder_count {
+            let start = n32(list, i * folder_len)?
+            if start > size { fail ends_early() }
+            let run = CabRun { parts: part_of_parts(h.parts, start, size - start)?, count: n16(list, i * folder_len + 4)?, reserved: h.reserved }
+            if continued && i == 0 {
+                folders[base].runs.push(run)
+            } else {
+                folders.push(CabFolder { method: n16(list, i * folder_len + 6)?, runs: [run] })
+            }
+        }
+        at = 0
+        for _ in 0..file_count {
+            let f = cut(files, at, 16)?
+            at += 16
+            let name = cab_text(files, mut at)?
+            let number = u16_at(f, 8)
+            // Listed there already.
+            if number == IN_PREVIOUS || number == IN_BOTH { continue }
+            let folder = if number == IN_NEXT { folders.len() - 1 } else { base + number }
+            if folder >= folders.len() { fail bad("a file has no folder") }
+            out.push(CabFile { name: "", size: u32_at(f, 0), modified: from_dos(u16_at(f, 10), u16_at(f, 12)), folder, offset: u32_at(f, 4) })
+            raws.push((name, u16_at(f, 14) & 0x80 != 0))
+        }
+    }
+    let texts = decode_names(raws, how)
+    for i in 0..out.len() { out[i].name = texts[i].clone() }
+    out
+}
+
+/// Every part of the disk is one cabinet of the set.
+pub fn read_cab(d: Disk, mut x: Index, how: Names) needs { Host, Watch, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let heads: Vec<CabHead> = []
+    for p in d.parts { heads.push(cab_head(d, [(p.at, p.len)])?) }
+    let folders: Vec<CabFolder> = []
+    for f in cab_set(d, heads, mut folders, how)? {
+        x.add(Entry { name: plain_name(f.name), size: f.size, packed: NONE, modified: f.modified, stream: f.folder, offset: f.offset })?
+    }
+    x.folders = folders
+}
+
+/// All cabinets of the set that `path` belongs to, in their order.
+pub fn cab_files(d: Disk, path: str) -> Vec<str> needs { Watch, std.sys.Fs } fails { Failed } {
+    let first = cab_head(d, [(0, d.size())])?
+    let out: Vec<str> = [path.clone()]
+    let seen: Set<str> = Set.new<str>()
+    let name = first.previous.clone()
+    while !name.is_empty() {
+        let (file, h) = cab_neighbour(path, name, mut seen)?
+        out.insert(0, file) catch { _ => () }
+        name = h.previous.clone()
+    }
+    name = first.next.clone()
+    while !name.is_empty() {
+        let (file, h) = cab_neighbour(path, name, mut seen)?
+        out.push(file)
+        name = h.next.clone()
+    }
+    out
+}
+
+priv fn cab_neighbour(path: str, name: str, mut seen: Set<str>) -> (str, CabHead) needs { Watch, std.sys.Fs } fails { Failed } {
+    if !seen.insert(std.text.lower(name)) || seen.len() > 1000 { fail bad("a set of cabinets has no end") }
+    let .Some(file) = neighbour(path, name)? else { fail Failed { message: "${printable(name)} is missing; it holds a part of this archive" } }
+    let d = Disk.open_all([file.clone()])?
+    let h = cab_head(d, [(0, d.size())]) catch { f => { Disk.close(move d); fail f } }
+    Disk.close(move d)
+    (file, h)
+}
+
+/// Another file of the same folder, by a name out of an archive.
+pub fn neighbour(path: str, name: str) -> Option<str> needs { Watch, std.sys.Fs } fails { Failed } {
+    if name.is_empty() || name == ".." || name == "." || name.contains("/") || name.contains("\\") || name.contains(":") { return .None }
+    let file = beside(path, name)
+    if kind_at(file)? is .Some(.File) { .Some(file) } else { .None }
+}

@@ -1,0 +1,253 @@
+/// Reading an archive back: all of it, or the start of one entry.
+namespace arc
+
+/// Unpacks everything without writing it. Checksums, sizes and names have to be right.
+pub fn test_archive(archive: str, o: OpenOptions) -> Report needs { Host, Watch, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
+    let a = Archive.open_quick(archive, o)?
+    defer Archive.close(move a)
+    let report = Report {}
+    if a.index.format.is_packed_tar() {
+        let w = TarWalk.open(a.disk, a.index.format)?
+        while w.next(a.disk)? is .Some(e) {
+            if !testable(mut report, e) { continue }
+            report.bytes += drain(mut w.r, a.disk, e) catch { x => fail of_entry(e, x) }
+            report.files += 1
+        }
+        return report
+    }
+    // Entries with data of their own are shared among the threads.
+    let shares: Vec<Vec<u64>> = []
+    let chained: Vec<u64> = []
+    let size: u64 = 0
+    for i in 0..a.index.entries.len() {
+        let e = a.index.entries[i]
+        if !testable(mut report, e) { continue }
+        report.files += 1
+        if e.stream != NONE || e.size == NONE { chained.push(i); continue }
+        let k = shares.len()
+        if k == 0 || shares[k - 1].len() >= 64 || size >= 4_194_304 {
+            shares.push([])
+            size = 0
+            k += 1
+        }
+        size += e.size
+        report.bytes += e.size
+        shares[k - 1].push(i)
+    }
+    let paths = a.disk.paths()
+    let x = a.index
+    for why in std.tasks.par_map_dynamic(shares, 1, { s => test_share(paths, x, s) }) {
+        if !why.is_empty() { fail Failed { message: why.clone() } }
+    }
+    let r = Reader.new()
+    let order = by_place(chained.map({ c => (a.index.entries[c].stream, a.index.entries[c].offset) }))
+    for k in order {
+        let i = chained[k]
+        let e = a.index.entries[i]
+        report.bytes += test_one(mut r, a.index, a.disk, i) catch { f => fail of_entry(e, f) }
+    }
+    report
+}
+
+/// Folders and links have no data; what this program cannot unpack is reported.
+priv fn testable(mut report: Report, e: Entry) -> bool {
+    if e.folder || e.link { return false }
+    if !e.problem.is_empty() {
+        report.skip(e.name, e.problem)
+        return false
+    }
+    if (try safe_name(e.name)) is .Err(why) { report.skip(e.name, why.reason()) }
+    true
+}
+
+priv fn test_share(paths: Vec<str>, x: Index, ids: Vec<u64>) -> str needs { Watch, std.sys.Fs } {
+    try {
+        let d = Disk.open_all(paths)?
+        defer Disk.close(move d)
+        let r = Reader.new()
+        for i in ids { let _ = test_one(mut r, x, d, i) catch { f => fail of_entry(x.entries[i], f) } }
+        ""
+    } catch { Failed { message } => message }
+}
+
+pub fn test_one(mut r: Reader, x: Index, d: Disk, i: u64) -> u64 needs { Watch, std.sys.Fs } fails { Failed } {
+    r.open(x, d, i)?
+    drain(mut r, d, x.entries[i])?
+}
+
+priv fn drain(mut r: Reader, d: Disk, e: Entry) -> u64 needs { Watch, std.sys.Fs } fails { Failed } {
+    let size: u64 = 0
+    let crc: u32 = 0
+    while r.left > 0 {
+        r.next(d)?
+        let n = r.piece().len()
+        crc = std.hash.crc32_from(crc, r.piece())
+        r.used(n)
+        step(n)?
+        size += n
+    }
+    if e.crc is .Some(want) && want != crc { fail bad_sum() }
+    r.finish(d)?
+    size
+}
+
+/// Compares a new archive with the files that it was made from; gives the ones that differ.
+/// `temps` are its files, which do not have their names yet.
+pub fn compare(temps: Vec<str>, items: Vec<Item>, o: OpenOptions) -> Vec<str> needs { Host, Watch, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let disk = Disk.open_all(temps)?
+    let index = read_index(disk, temps[0], o) catch { x => { Disk.close(move disk); fail x } }
+    let a = Archive { disk: move disk, index }
+    defer Archive.close(move a)
+    let places: Map<str, u64> = Map.new()
+    for i in 0..items.len() { let _ = places.insert(items[i].name.clone(), i) }
+    let good: Vec<bool> = Vec.filled(items.len(), false)
+    let single = a.index.format is .Gz | .Zst | .Xz | .Bz2
+    if a.index.format.is_packed_tar() {
+        let w = TarWalk.open(a.disk, a.index.format)?
+        while w.next(a.disk)? is .Some(e) {
+            let .Ok(i) = try places.get(plain_name(e.name)) else { continue }
+            let k: u64 = i
+            good[k] = if items[k].folder { e.folder } else { same_file(mut w.r, a.disk, items[k])? }
+        }
+    } else {
+        let r = Reader.new()
+        for n in 0..a.index.entries.len() {
+            let e = a.index.entries[n]
+            let k: u64 = 0
+            if !single {
+                let .Ok(i) = try places.get(plain_name(e.name)) else { continue }
+                k = i
+            }
+            if items[k].folder { good[k] = e.folder; continue }
+            r.open(a.index, a.disk, n)?
+            good[k] = same_file(mut r, a.disk, items[k])?
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..items.len() { if !good[i] { out.push(items[i].name.clone()) } }
+    out
+}
+
+/// Whether the file on the disk has what `r` gives.
+priv fn same_file(mut r: Reader, d: Disk, item: Item) -> bool needs { Watch, std.sys.Fs } fails { Failed } {
+    let f = Disk.open_all([item.path.clone()]) catch { _ => return false }
+    defer Disk.close(move f)
+    let at: u64 = 0
+    let equal = true
+    let there = std.bytes.Bytes.new()
+    while r.left > 0 {
+        r.next(d)?
+        let n = r.piece().len()
+        there.clear()
+        if equal && (f.read(at, n, mut there)? != n || there.view_of() != r.piece()) { equal = false }
+        r.used(n)
+        at += n
+    }
+    r.finish(d)?
+    equal && at == f.size()
+}
+
+// The start of an entry, for people.
+
+pub enum Preview {
+    Text { text: str, language: str, cut: bool }
+    Image { kind: str, bytes: std.bytes.Bytes }
+    Binary { head: str, why: str }
+}
+
+priv const TEXT_MOST: u64 = 1_048_576
+priv const IMAGE_MOST: u64 = 33_554_432
+
+priv const LANGUAGES: [(str, str); 40] = [
+    ("rs", "rust"), ("blood", "blood"), ("c", "c"), ("h", "c"), ("cpp", "cpp"), ("hpp", "cpp"), ("cs", "csharp"), ("java", "java"), ("js", "javascript"), ("mjs", "javascript"),
+    ("ts", "typescript"), ("tsx", "typescript"), ("jsx", "javascript"), ("py", "python"), ("rb", "ruby"), ("go", "go"), ("php", "php"), ("swift", "swift"), ("kt", "kotlin"), ("sql", "sql"),
+    ("sh", "shell"), ("ps1", "powershell"), ("bat", "batch"), ("cmd", "batch"), ("html", "html"), ("htm", "html"), ("css", "css"), ("scss", "scss"), ("xml", "xml"), ("svg", "xml"),
+    ("json", "json"), ("yaml", "yaml"), ("yml", "yaml"), ("toml", "toml"), ("ini", "ini"), ("cfg", "ini"), ("md", "markdown"), ("csv", "csv"), ("log", "log"), ("txt", "text"),
+]
+
+pub fn extension(name: str) -> str {
+    let parts = std.text.ascii_lower_str(name).split("/")
+    let ends = parts[parts.len() - 1].split(".")
+    if ends.len() < 2 { "" } else { ends[ends.len() - 1].clone() }
+}
+
+/// The kind of a picture, by its first bytes.
+pub fn image_kind(b: [u8]) -> Option<str> {
+    if b.len() < 12 { return .None }
+    let first = u32_at(b, 0)
+    if first == 0x474e_5089 { return .Some("image/png") }
+    if first & 0xff_ffff == 0xff_d8ff { return .Some("image/jpeg") }
+    if first == 0x3846_4947 { return .Some("image/gif") }
+    if first & 0xffff == 0x4d42 { return .Some("image/bmp") }
+    if first == 0x4646_4952 && u32_at(b, 8) == 0x5042_4557 { return .Some("image/webp") }
+    if first == 0x0001_0000 { return .Some("image/x-icon") }
+    .None
+}
+
+pub fn preview(x: Index, d: Disk, i: u64) -> Preview needs { Watch, std.sys.Fs } fails { Failed } {
+    let e = x.entries[i]
+    if e.folder { fail Failed { message: "${printable(e.name)} is a folder" } }
+    if !e.problem.is_empty() { fail Failed { message: "${printable(e.name)}: ${e.problem}" } }
+    let r = Reader.new()
+    r.open(x, d, i)?
+    let b = std.bytes.Bytes.new()
+    let most: u64 = if extension(e.name) is "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" { IMAGE_MOST } else { TEXT_MOST }
+    while r.left > 0 && b.len() < most {
+        r.next(d)?
+        let n = std.num.min(r.piece().len(), most - b.len())
+        b.push_bytes(r.piece()[0..n])
+        r.used(n)
+    }
+    let cut = r.left > 0
+    if image_kind(b.view_of()) is .Some(kind) { return .Image { kind, bytes: b } }
+    if as_shown(b.view_of()) is .Some(text) {
+        let ext = extension(e.name)
+        let language = "text"
+        for (end, name) in LANGUAGES { if ext == end { language = name.clone() } }
+        return .Text { text, language, cut }
+    }
+    .Binary { head: hex_head(b.view_of()), why: "Binary data" }
+}
+
+/// Text in UTF-8 or UTF-16, or `.None` for binary data.
+priv fn as_shown(b: [u8]) -> Option<str> {
+    if b.len() >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff)) {
+        let w: Vec<u16> = []
+        let i: u64 = 2
+        while i + 1 < b.len() {
+            w.push(if b[0] == 0xff { b[i].to_u16() | b[i + 1].to_u16() << 8 } else { b[i + 1].to_u16() | b[i].to_u16() << 8 })
+            i += 2
+        }
+        return .Some(from_utf16(w))
+    }
+    let odd: u64 = 0
+    for c in b { if c == 0 { return .None } else if c < 32 && c != 9 && c != 10 && c != 13 && c != 12 && c != 27 { odd += 1 } }
+    if odd * 50 > b.len() { return .None }
+    let text = std.text.from_utf8_lossy(b)
+    .Some(if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text })
+}
+
+/// The first bytes as numbers and as letters.
+pub fn hex_head(b: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < b.len() && at < 512 {
+        for k in 0..4 { out.push_byte(digits.byte((at >> (12 - 4 * k)) & 15)) }
+        out.push_str("  ")
+        for i in at..at + 16 {
+            if i < b.len() {
+                out.push_byte(digits.byte((b[i] >> 4).to_u64()))
+                out.push_byte(digits.byte((b[i] & 15).to_u64()))
+                out.push_byte(' ')
+            } else {
+                out.push_str("   ")
+            }
+        }
+        out.push_byte(' ')
+        for i in at..std.num.min(at + 16, b.len()) { out.push_byte(if b[i] >= 32 && b[i] < 127 { b[i] } else { '.' }) }
+        out.push_byte('\n')
+        at += 16
+    }
+    out.to_str() ?? ""
+}

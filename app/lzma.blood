@@ -1,0 +1,411 @@
+/// LZMA and LZMA2, the methods of nearly every 7z.
+namespace arc
+
+// Where each group of probabilities starts in `Lzma.probs`.
+pub const P_MATCH: u64 = 0
+pub const P_REP: u64 = 192
+pub const P_REP_G0: u64 = 204
+pub const P_REP_G1: u64 = 216
+pub const P_REP_G2: u64 = 228
+pub const P_REP0_LONG: u64 = 240
+pub const P_SLOT: u64 = 432
+pub const P_SPECIAL: u64 = 688
+pub const P_ALIGN: u64 = 816
+pub const P_LEN: u64 = 832
+pub const P_REP_LEN: u64 = 1346
+pub const P_LITERAL: u64 = 1860
+// Inside the probabilities of a length.
+pub const L_LOW: u64 = 2
+pub const L_MID: u64 = 130
+pub const L_HIGH: u64 = 258
+pub const HALF: u16 = 1024
+
+/// A larger dictionary than this is refused: it would have to be in memory.
+pub const MAX_DICT: u64 = 1_610_612_736
+
+@derive(Copy)
+priv struct Range { range: u32, code: u32, at: u64 }
+
+@derive(Copy, Eq)
+priv enum Chunk { Header, Packed, Plain, Done }
+
+pub struct Lzma {
+    probs: Vec<u16>
+    lc: u64 = 0
+    lp_mask: u64 = 0
+    pos_mask: u64 = 0
+    state: u64 = 0
+    rep0: u64 = 0
+    rep1: u64 = 0
+    rep2: u64 = 0
+    rep3: u64 = 0
+    rc: Range = Range { range: 0, code: 0, at: 0 }
+    /// The position since the last reset, which some probabilities depend on.
+    count: u64 = 0
+    /// LZMA2: chunks with a header of their own.
+    chunked: bool = false
+    chunk: Chunk = .Header
+    /// What is left to unpack of the chunk, or of the whole LZMA stream.
+    left: u64 = 0
+    /// Where the packed chunk must end, counted from `Input.at`.
+    packed: u64 = 0
+    /// LZMA2: what the next chunk has to bring with it.
+    needs_dict: bool = true
+    needs_props: bool = true
+}
+
+pub fn Lzma.new() -> Lzma { Lzma { probs: [] } }
+
+pub fn Lzma.done(d: Lzma) -> bool { d.chunk is .Done }
+
+/// Plain LZMA of `size` bytes; returns the size of the dictionary.
+pub fn Lzma.start(mut d: Lzma, props: [u8], size: u64) -> u64 fails { Failed } {
+    if props.len() < 5 { fail damaged() }
+    d.set_props(props[0], 12)?
+    d.reset()
+    d.chunked = false
+    d.chunk = .Header
+    d.left = size
+    d.count = 0
+    checked_dict(std.bytes.load_u32_le(props, 1).to_u64(), size)
+}
+
+/// LZMA2; returns the size of the dictionary.
+pub fn Lzma.start2(mut d: Lzma, props: [u8]) -> u64 fails { Failed } {
+    if props.len() < 1 || props[0] > 40 { fail damaged() }
+    d.chunked = true
+    d.chunk = .Header
+    d.needs_dict = true
+    d.needs_props = true
+    let n = props[0].to_u64()
+    std.num.max(if n == 40 { 4_294_967_295 } else { (2 | (n & 1)) << (n / 2 + 11) }, 4096)
+}
+
+priv fn checked_dict(dict: u64, _size: u64) -> u64 { std.num.max(dict, 4096) }
+
+priv fn Lzma.set_props(mut d: Lzma, byte: u8, most: u64) fails { Failed } {
+    let b = byte.to_u64()
+    if b >= 225 { fail damaged() }
+    d.lc = b % 9
+    let lp = b / 9 % 5
+    if d.lc + lp > most { fail damaged() }
+    d.lp_mask = (1 << lp) - 1
+    d.pos_mask = (1 << (b / 45)) - 1
+    let want = P_LITERAL + (768 << (d.lc + lp))
+    if d.probs.len() != want { d.probs = Vec.filled(want, HALF) }
+}
+
+priv fn Lzma.reset(mut d: Lzma) {
+    std.slice.fill(mut d.probs.view_of_mut(), HALF)
+    d.state = 0
+    d.rep0 = 0
+    d.rep1 = 0
+    d.rep2 = 0
+    d.rep3 = 0
+}
+
+/// The five bytes that start the range coder.
+priv fn Lzma.start_range(mut d: Lzma, mut i: Input) fails { Failed } {
+    let b = i.buf.view_of()
+    if b[i.at] != 0 { fail damaged() }
+    d.rc.range = 0xffff_ffff
+    d.rc.code = std.bytes.load_u32_le(b, i.at + 1).swap_bytes()
+    i.at += 5
+}
+
+/// Unpacks until `w` is full, `i` runs out or the stream ends.
+pub fn Lzma.run(mut d: Lzma, mut w: Window, mut i: Input) -> Need fails { Failed } {
+    if w.copy_len > 0 {
+        let before = w.pos
+        w.repeat(w.copy_dist, w.copy_len)
+        d.left -= w.pos - before
+        d.count += w.pos - before
+    }
+    while true {
+        if d.chunk is .Done { return .Nothing }
+        if w.pos >= w.limit && d.left > 0 && !(d.chunk is .Header) { return .Room }
+        if i.at > i.safe() || i.buf.is_empty() { return .Input }
+        match d.chunk {
+            .Header => {
+                if d.chunked {
+                    d.chunk_header(mut w, mut i)?
+                } else {
+                    d.start_range(mut i)?
+                    d.chunk = .Packed
+                }
+            },
+            .Plain => {
+                let n = std.num.min(std.num.min(d.left, w.limit - w.pos), std.num.max(i.real, i.at) - i.at)
+                if n == 0 { return .Input }
+                let _ = std.slice.copy_bytes(mut w.buf.slice_mut(w.pos, w.pos + n), i.buf.view_range(i.at, i.at + n))
+                i.at += n
+                w.pos += n
+                w.known += n
+                d.count += n
+                d.left -= n
+                if d.left == 0 { d.chunk = .Header }
+            },
+            _ => {
+                let from = i.at
+                let marker = d.symbols(mut w, mut i)?
+                if d.chunked {
+                    if i.at - from > d.packed { fail damaged() }
+                    d.packed -= i.at - from
+                }
+                if marker && d.chunked { fail damaged() }
+                if marker || (d.left == 0 && w.copy_len == 0) {
+                    if d.chunked {
+                        if d.packed != 0 || d.rc.code != 0 { fail damaged() }
+                        d.chunk = .Header
+                    } else {
+                        if i.at > i.real { fail Failed { message: "the packed data ends too early" } }
+                        d.chunk = .Done
+                    }
+                }
+            },
+        }
+    }
+    .Nothing
+}
+
+priv fn Lzma.chunk_header(mut d: Lzma, mut w: Window, mut i: Input) fails { Failed } {
+    let b = i.buf.view_of()
+    let control = b[i.at].to_u64()
+    if i.at >= i.real { fail Failed { message: "the packed data ends too early" } }
+    if control == 0 {
+        i.at += 1
+        d.chunk = .Done
+        return
+    }
+    let low = (b[i.at + 1].to_u64() << 8 | b[i.at + 2].to_u64()) + 1
+    if control >= 0xe0 || control == 1 {
+        d.needs_dict = false
+        d.count = 0
+        w.known = 0
+    } else if d.needs_dict {
+        fail damaged()
+    }
+    if control < 0x80 {
+        if control > 2 { fail damaged() }
+        d.left = low
+        d.chunk = .Plain
+        i.at += 3
+        return
+    }
+    d.left = ((control & 0x1f) << 16) + low
+    d.packed = (b[i.at + 3].to_u64() << 8 | b[i.at + 4].to_u64()) + 1
+    let props = b[i.at + 5]
+    i.at += 5
+    let mode = (control >> 5) & 3
+    if mode >= 2 {
+        i.at += 1
+        d.set_props(props, 4)?
+        d.needs_props = false
+    } else if d.needs_props {
+        fail damaged()
+    }
+    if mode >= 1 { d.reset() }
+    if d.packed < 5 { fail damaged() }
+    d.start_range(mut i)?
+    d.packed -= 5
+    d.chunk = .Packed
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Range.bit(mut r: Range, src: [u8], mut probs: [u16], i: u64) -> u32 {
+    if r.range < 0x100_0000 {
+        r.range <<= 8
+        r.code = (r.code << 8) | src[r.at].to_u32()
+        r.at += 1
+    }
+    let p = probs[i].to_u32()
+    let bound = (r.range >> 11) * p
+    if r.code < bound {
+        r.range = bound
+        probs[i] = (p + ((2048 - p) >> 5)).to_u16()
+        return 0
+    }
+    r.range -= bound
+    r.code -= bound
+    probs[i] = (p - (p >> 5)).to_u16()
+    1
+}
+
+/// `n` bits, the highest first.
+@inline(always)
+@overflow(wrap)
+priv fn Range.tree(mut r: Range, src: [u8], mut probs: [u16], base: u64, n: u64) -> u64 {
+    let m: u64 = 1
+    for _ in 0..n { m = (m << 1) | r.bit(src, mut probs, base + m).to_u64() }
+    m - (1u64 << n)
+}
+
+/// `n` bits, the lowest first.
+@inline
+@overflow(wrap)
+priv fn Range.reverse(mut r: Range, src: [u8], mut probs: [u16], base: u64, n: u64) -> u64 {
+    let m: u64 = 1
+    let v: u64 = 0
+    for k in 0..n {
+        let b = r.bit(src, mut probs, base + m).to_u64()
+        m = (m << 1) | b
+        v |= b << k
+    }
+    v
+}
+
+@inline
+@overflow(wrap)
+priv fn Range.length(mut r: Range, src: [u8], mut probs: [u16], base: u64, pos: u64) -> u64 {
+    if r.bit(src, mut probs, base) == 0 { return 2 + r.tree(src, mut probs, base + L_LOW + (pos << 3), 3) }
+    if r.bit(src, mut probs, base + 1) == 0 { return 10 + r.tree(src, mut probs, base + L_MID + (pos << 3), 3) }
+    18 + r.tree(src, mut probs, base + L_HIGH, 8)
+}
+
+@inline
+@overflow(wrap)
+priv fn Range.direct(mut r: Range, src: [u8], n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        if r.range < 0x100_0000 {
+            r.range <<= 8
+            r.code = (r.code << 8) | src[r.at].to_u32()
+            r.at += 1
+        }
+        r.range >>= 1
+        let b = if r.code >= r.range { 1u64 } else { 0u64 }
+        if b == 1 { r.code -= r.range }
+        v = (v << 1) | b
+    }
+    v
+}
+
+/// Literals and matches; `true` when the stream says that it ends.
+@overflow(wrap)
+priv fn Lzma.symbols(mut d: Lzma, mut w: Window, mut i: Input) -> bool fails { Failed } {
+    let safe = i.safe()
+    let stop = std.num.min(w.limit, w.pos + d.left)
+    let r = d.rc
+    r.at = i.at
+    let start = w.pos
+    let at = start
+    let left = d.left
+    let count = d.count - start
+    let known = w.known - start
+    let dict = w.dict
+    let ring = dict + SLACK
+    let limit = w.limit
+    let cut: u64 = 0
+    let dst = w.buf.view_of_mut()
+    let lc = d.lc
+    let lp_mask = d.lp_mask
+    let pos_mask = d.pos_mask
+    let rep1 = d.rep1
+    let rep2 = d.rep2
+    let rep3 = d.rep3
+    let state = d.state
+    let rep0 = d.rep0
+    let ended = false
+    let bad = false
+    let src = i.buf.view_of()
+    let probs = d.probs.view_of_mut()
+    while at < stop && r.at <= safe {
+        let here = count + at
+        let pos = here & pos_mask
+        if r.bit(src, mut probs, P_MATCH + (state << 4) + pos) == 0 {
+            let before: u64 = 0
+            if known + at > 0 { before = dst[if at > 0 { at - 1 } else { ring - 1 }].to_u64() }
+            let base = P_LITERAL + 768 * (((here & lp_mask) << lc) + (before >> (8 - lc)))
+            let m: u64 = 1
+            if state >= 7 {
+                if rep0 >= known + at { bad = true; break }
+                let other = dst[if rep0 < at { at - rep0 - 1 } else { at + ring - rep0 - 1 }].to_u64()
+                while m < 0x100 {
+                    other <<= 1
+                    let side = other & 0x100
+                    let b = r.bit(src, mut probs, base + 0x100 + side + m).to_u64()
+                    m = (m << 1) | b
+                    if side >> 8 != b { break }
+                }
+            }
+            while m < 0x100 { m = (m << 1) | r.bit(src, mut probs, base + m).to_u64() }
+            dst[at] = m.to_u8()
+            at += 1
+            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
+            continue
+        }
+        let len: u64 = 1
+        if r.bit(src, mut probs, P_REP + state) == 0 {
+            rep3 = rep2
+            rep2 = rep1
+            rep1 = rep0
+            len = r.length(src, mut probs, P_LEN, pos)
+            state = if state < 7 { 7 } else { 10 }
+            let slot = r.tree(src, mut probs, P_SLOT + (std.num.min(len - 2, 3) << 6), 6)
+            rep0 = slot
+            if slot >= 4 {
+                let n = (slot >> 1) - 1
+                rep0 = (2 | (slot & 1)) << n
+                if slot < 14 {
+                    rep0 += r.reverse(src, mut probs, P_SPECIAL + rep0 - slot, n)
+                } else {
+                    rep0 += r.direct(src, n - 4) << 4
+                    rep0 += r.reverse(src, mut probs, P_ALIGN, 4)
+                    if rep0 == 0xffff_ffff { ended = true; break }
+                }
+            }
+        } else {
+            let short = false
+            if r.bit(src, mut probs, P_REP_G0 + state) == 0 {
+                short = r.bit(src, mut probs, P_REP0_LONG + (state << 4) + pos) == 0
+            } else {
+                let dist = rep1
+                if r.bit(src, mut probs, P_REP_G1 + state) != 0 {
+                    dist = rep2
+                    if r.bit(src, mut probs, P_REP_G2 + state) != 0 {
+                        dist = rep3
+                        rep3 = rep2
+                    }
+                    rep2 = rep1
+                }
+                rep1 = rep0
+                rep0 = dist
+            }
+            if short {
+                state = if state < 7 { 9 } else { 11 }
+            } else {
+                len = r.length(src, mut probs, P_REP_LEN, pos)
+                state = if state < 7 { 8 } else { 11 }
+            }
+        }
+        if rep0 >= known + at || rep0 >= dict || len > left - (at - start) { bad = true; break }
+        if len > limit - at {
+            cut = len - (limit - at)
+            len = limit - at
+        }
+        repeat(mut dst, ring, at, rep0 + 1, len)
+        at += len
+    }
+    if bad { fail damaged() }
+    d.left = left - (at - start)
+    d.count = count + at
+    w.pos = at
+    w.known = known + at
+    w.copy_len = cut
+    w.copy_dist = rep0 + 1
+    d.state = state
+    d.rep0 = rep0
+    d.rep1 = rep1
+    d.rep2 = rep2
+    d.rep3 = rep3
+    // The coder reads one byte more at the end of a chunk.
+    if d.left == 0 && cut == 0 && !ended && r.range < 0x100_0000 {
+        r.range <<= 8
+        r.code = (r.code << 8) | src[r.at].to_u32()
+        r.at += 1
+    }
+    d.rc = r
+    i.at = r.at
+    ended
+}

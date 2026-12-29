@@ -1,0 +1,208 @@
+/// The directory of a ZIP. The files themselves are read one after another, straight from the archive.
+namespace arc
+
+priv const TAIL: u64 = 66_000
+
+/// Where the directory is: its offset, its size, and how far everything is shifted by data before the archive.
+priv struct Directory { at: u64, size: u64, count: u64, shift: u64, comment: Vec<u8> }
+
+priv fn find_directory(disk: Disk) -> Option<Directory> needs { Watch, std.sys.Fs } fails { Failed } {
+    let size = disk.size()
+    if size < 22 { return .None }
+    let from = size - std.num.min(size, TAIL)
+    let tail = std.bytes.Bytes.new()
+    disk.exact(from, size - from, mut tail)?
+    let b = tail.view_of()
+    let at = b.len() - 22
+    while !(u32_at(b, at) == 0x0605_4b50 && at + 22 + u16_at(b, at + 20) <= b.len()) {
+        if at == 0 { return .None }
+        at -= 1
+    }
+    let d = Directory { count: u16_at(b, at + 10), size: u32_at(b, at + 12), at: u32_at(b, at + 16), shift: 0, comment: [] }
+    d.comment.push_bytes(b[at + 22..at + 22 + u16_at(b, at + 20)])
+    let end = from + at
+    if at >= 20 && u32_at(b, at - 20) == 0x0706_4b50 {
+        let big_at = u64_at(b, at - 12)
+        let big = std.bytes.Bytes.new()
+        // Data before the archive moves this record as well; it is right before its locator then.
+        if end < 76 { fail bad_directory() }
+        if big_at > end - 76 { big_at = end - 76 }
+        disk.exact(big_at, 56, mut big)?
+        if u32_at(big.view_of(), 0) != 0x0606_4b50 {
+            big_at = end - 76
+            disk.exact(big_at, 56, mut big)?
+        }
+        if u32_at(big.view_of(), 0) != 0x0606_4b50 { fail bad_directory() }
+        d.count = u64_at(big.view_of(), 32)
+        d.size = u64_at(big.view_of(), 40)
+        d.at = u64_at(big.view_of(), 48)
+        end = big_at
+    }
+    if d.size > end || d.at > end - d.size { fail bad_directory() }
+    d.shift = end - d.size - d.at
+    .Some(d)
+}
+
+priv fn bad_directory() -> Failed { Failed { message: "the directory of the archive is damaged" } }
+
+/// Whether the file ends like a ZIP; a program that unpacks itself does as well.
+pub fn has_directory(disk: Disk) -> bool needs { Watch, std.sys.Fs } {
+    (try find_directory(disk)) is .Ok(.Some(_))
+}
+
+pub fn read_zip(disk: Disk, names: Names) -> Vec<Entry> needs { Watch, Host, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let .Some(d) = find_directory(disk)? else { fail Failed { message: "the end of the archive is missing" } }
+    if d.count > d.size / 46 { fail bad_directory() }
+    let raw = std.bytes.Bytes.new()
+    disk.exact(d.at + d.shift, d.size, mut raw)?
+    // Some programs leave a gap between the directory and its end record.
+    if d.shift > 0 && d.count > 0 && u32_at(raw.view_of(), 0) != 0x0201_4b50 {
+        d.shift = 0
+        disk.exact(d.at, d.size, mut raw)?
+    }
+    let b = raw.view_of()
+    let entries: Vec<Entry> = []
+    let raws: Vec<(Vec<u8>, bool)> = []
+    let at: u64 = 0
+    for _ in 0..d.count {
+        if at + 46 > b.len() || u32_at(b, at) != 0x0201_4b50 { fail bad_directory() }
+        let name_end = at + 46 + u16_at(b, at + 28)
+        let extras = name_end + u16_at(b, at + 30)
+        let next = extras + u16_at(b, at + 32)
+        if next > b.len() { fail bad_directory() }
+        let e = read_entry(b[at..name_end], b[name_end..extras])?
+        if e.at > std.u64.MAX - d.shift { fail bad_directory() }
+        e.at += d.shift
+        entries.push(e)
+        let name: Vec<u8> = []
+        name.push_bytes(b[at + 46..name_end])
+        raws.push((name, u16_at(b, at + 8) & 0x800 != 0))
+        at = next
+    }
+    let texts = decode_names(raws, names)
+    for i in 0..entries.len() {
+        // A name in UTF-8 may be in an extra field; it was made for programs that know it.
+        if entries[i].name.is_empty() { entries[i].name = texts[i].clone() }
+        entries[i].folder = entries[i].folder || entries[i].name.ends_with("/") || entries[i].name.ends_with("\\")
+    }
+    entries
+}
+
+priv fn read_entry(b: [u8], extra: [u8]) -> Entry needs { std.sys.Clock } fails { Failed } {
+    let flags = u16_at(b, 8)
+    let e = Entry { name: "", crc: .Some(u32_at(b, 16).to_u32()) }
+    e.packed = u32_at(b, 20)
+    e.size = u32_at(b, 24)
+    e.at = u32_at(b, 42)
+    e.attributes = .Some(u32_at(b, 38).to_u32())
+    let method = u16_at(b, 10)
+    if flags & 1 != 0 { e.lock = .Classic { check: if flags & 8 != 0 { b[13] } else { b[19] } } }
+    if method == 99 {
+        // The real method and the strength are in an extra field.
+        let k: u64 = 0
+        while k + 4 <= extra.len() {
+            let len = u16_at(extra, k + 2)
+            if u16_at(extra, k) == 0x9901 && len >= 7 && k + 11 <= extra.len() && extra[k + 8] >= 1 && extra[k + 8] <= 3 {
+                e.lock = .Aes { strength: extra[k + 8].to_u64() }
+                method = u16_at(extra, k + 9)
+                // The second version leaves the checksum out; the one of the encryption is enough.
+                if u16_at(extra, k + 4) == 2 { e.crc = .None }
+            }
+            k += 4 + len
+        }
+    }
+    match method {
+        0 => { e.method = .Stored },
+        8 => { e.method = .Deflate },
+        9 => { e.method = .Deflate64 },
+        12 => { e.method = .Bzip2 },
+        14 => { e.method = .Lzma },
+        20 | 93 => { e.method = .Zstd },
+        95 => { e.method = .Xz },
+        _ => { e.problem = "compression method $method is not supported" },
+    }
+    if flags & 0x40 != 0 { e.problem = "its encryption is not supported" }
+    // Unix programs store a symbolic link as a file with the link mode, whose content is the target.
+    e.link = b[41] >> 4 == 0xa
+    let at: u64 = 0
+    while at + 4 <= extra.len() {
+        let id = u16_at(extra, at)
+        let len = u16_at(extra, at + 2)
+        let from = at + 4
+        at = from + len
+        if at > extra.len() { break }
+        if id == 1 {
+            // Only the values that did not fit above are here, in this order.
+            for k in 0..3 {
+                let short = if k == 0 { e.size } else if k == 1 { e.packed } else { e.at }
+                if short != 0xffff_ffff { continue }
+                if from + 8 > at { fail bad_directory() }
+                let long = u64_at(extra, from)
+                if k == 0 { e.size = long } else if k == 1 { e.packed = long } else { e.at = long }
+                from += 8
+            }
+        } else if id == 0x5455 && len >= 5 && extra[from] & 1 == 1 {
+            e.modified = .Some(std.time.Timestamp { ns: u32_at(extra, from + 1).to_u32().to_i32().to_i64() * 1_000_000_000 })
+        } else if id == 0x7075 && len > 5 && extra[from] == 1 && std.hash.crc32(b[46..b.len()]).to_u64() == u32_at(extra, from + 1) {
+            e.name = std.text.from_utf8_lossy(extra[from + 5..at])
+        } else if id == 10 && len >= 32 && u16_at(extra, from + 4) == 1 {
+            e.modified = from_filetime(u64_at(extra, from + 8))
+        }
+    }
+    if e.modified is .None { e.modified = from_dos(u16_at(b, 14), u16_at(b, 12)) }
+    e
+}
+
+/// The records of the directory as they are, in the order of the entries, and the comment of the archive.
+pub fn zip_records(disk: Disk) -> (Vec<Vec<u8>>, Vec<u8>) needs { Watch, std.sys.Fs } fails { Failed } {
+    let .Some(d) = find_directory(disk)? else { fail bad_directory() }
+    let raw = std.bytes.Bytes.new()
+    disk.exact(d.at + d.shift, d.size, mut raw)?
+    if d.shift > 0 && d.count > 0 && u32_at(raw.view_of(), 0) != 0x0201_4b50 { disk.exact(d.at, d.size, mut raw)? }
+    let b = raw.view_of()
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for _ in 0..d.count {
+        let next = at + 46 + u16_at(b, at + 28) + u16_at(b, at + 30) + u16_at(b, at + 32)
+        let r: Vec<u8> = []
+        r.push_bytes(b[at..next])
+        out.push(r)
+        at = next
+    }
+    (out, d.comment)
+}
+
+/// Opens the data of an entry; where it starts is written in the header in front of it.
+pub fn Source.open_zip(mut s: Source, d: Disk, e: Entry, password: Option<str>) needs { Watch, std.sys.Fs } fails { Failed } {
+    let head = std.bytes.Bytes.new()
+    d.exact(e.at, 30, mut head)?
+    let b = head.view_of()
+    if u32_at(b, 0) != 0x0403_4b50 { fail Failed { message: "its header is damaged" } }
+    let at = e.at + 30 + u16_at(b, 26) + u16_at(b, 28)
+    let feed = Feed.plain(at, e.packed)
+    if !(e.lock is .None) {
+        let .Some(word) = password else { fail password_needed() }
+        match e.lock {
+            .Aes { strength } => {
+                let front = 6 + 4 * strength
+                if e.packed < front + 10 { fail damaged() }
+                d.exact(at, front, mut head)?
+                let .Some(c) = Crypt.zip_aes(word, strength, head.view_of()) else { fail wrong_password() }
+                let k = move c
+                d.exact(at + e.packed - 10, 10, mut head)?
+                k.tag.push_bytes(head.view_of())
+                feed = Feed { parts: [(at + front, e.packed - front - 10)], crypt: .Some(move k) }
+            },
+            .Classic { check } => {
+                if e.packed < 12 { fail damaged() }
+                d.exact(at, 12, mut head)?
+                let c = Crypt.classic(word)
+                c.undo(mut head.slice_mut(0, 12))
+                if head.byte(11) != check { fail wrong_password() }
+                feed = Feed { parts: [(at + 12, e.packed - 12)], crypt: .Some(move c) }
+            },
+            _ => (),
+        }
+    }
+    s.open(e.method, move feed, e.size, [])?
+}

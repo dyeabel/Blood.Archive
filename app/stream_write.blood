@@ -1,0 +1,322 @@
+/// TAR, also inside a compressed stream, and single compressed files. The data comes as one long stream that is
+/// cut into blocks; these are packed side by side.
+namespace arc
+
+/// Where the data comes from: first an old TAR with some changes, then files, as a TAR or one of them alone.
+pub struct Supply {
+    items: Vec<Item>
+    tar: bool
+    k: u64 = 0
+    at: u64 = 0
+    open: bool = false
+    done: bool = false
+    pub old: Option<TarCopy> = .None
+    /// Whether the packing counts the bytes.
+    slow: bool = false
+}
+
+pub fn Supply.new(move items: Vec<Item>, tar: bool) -> Supply { Supply { items, tar } }
+
+/// Appends the next piece, about a megabyte; `false` at the end.
+priv fn Supply.more(mut s: Supply, d: Disk, mut out: std.bytes.Bytes) -> bool needs { Watch, std.sys.Fs } fails { Failed } {
+    if s.done { return false }
+    let from_old = std.mem.replace(mut s.old, Option.None)
+    if from_old is .Some(c) {
+        let copy = move c
+        if copy.more(d, mut out)? { s.old = .Some(move copy) }
+        return true
+    }
+    if s.k == s.items.len() {
+        s.done = true
+        if s.tar { s.with_tar(mut out, .End)? }
+        return s.tar
+    }
+    let size = s.items[s.k].size
+    if !s.open {
+        if s.tar { s.with_tar(mut out, .Begin)? }
+        s.open = true
+        s.at = 0
+    }
+    let n = std.num.min(size - s.at, CHUNK)
+    if n > 0 {
+        read_span(Span { path: s.items[s.k].path.clone(), at: s.at, len: n }, mut out, s.slow)?
+        s.at += n
+    }
+    if s.at == size {
+        // The last block of a file is filled with zeros.
+        if s.tar { out.resize(out.len() + (512 - size % 512) % 512, 0) }
+        s.open = false
+        s.k += 1
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum TarPart { Begin, End }
+
+priv fn Supply.with_tar(mut s: Supply, mut out: std.bytes.Bytes, part: TarPart) fails { Failed } {
+    if part is .End {
+        out.resize(out.len() + 1024, 0)
+        return
+    }
+    let item = s.items[s.k]
+    let second: i64 = 1_000_000_000
+    let nanos = ((item.modified.ns % second) + second) % second
+    tar_header(mut out, item.name, item.folder, item.size, (item.modified.ns - nanos) / second, nanos, item.attributes)
+}
+
+/// Fills `buf` up to `want` bytes; fewer only at the end.
+priv fn Supply.fill(mut s: Supply, d: Disk, want: u64, mut buf: std.bytes.Bytes) needs { Watch, std.sys.Fs } fails { Failed } {
+    while buf.len() < want && s.more(d, mut buf)? { }
+}
+
+/// What a job made of one block.
+priv struct Squeezed { data: Vec<u8>, crc: u32, len: u64, crc64: u64 = 0, bz: Option<BzBlock> = .None, problem: str = "" }
+
+/// Packs everything that `s` gives. `d` is the old archive, or any file when there is none.
+pub fn write_stream(out: NewFile, method: Method, mut s: Supply, d: Disk, total: u64, name_time: Option<std.time.Timestamp>, o: PackOptions) needs { Watch, std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    s.slow = method is .Xz
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    if method is .Stored {
+        while s.more(d, mut buf)? {
+            if buf.len() < CHUNK { continue }
+            out.write(at, buf)?
+            at += buf.len()
+            buf.clear()
+        }
+        return out.write(at, buf)?
+    }
+    let bz_level: u64 = if o.level is .Store | .Fast { 1 } else { 9 }
+    let dict = o.dict(if method is .Zstd { std.num.max(total, 1) } else { total })
+    let (size, jobs) = match method {
+        .Gzip => (262_144u64, o.jobs()),
+        .Bzip2 => (bz_level * 100_000, o.jobs()),
+        .Xz => o.lzma_jobs(dict),
+        _ => (std.num.max(4 * dict, 8_388_608), std.num.max(1, std.num.min(o.jobs(), 16))),
+    }
+    let head: Vec<u8> = match method {
+        .Gzip => {
+            let h: Vec<u8> = [0x1f, 0x8b, 8, 0]
+            let t = match name_time { .Some(t) if t.ns > 0 && t.ns / 1_000_000_000 < 0xffff_ffff => t.ns / 1_000_000_000, _ => 0 }
+            h.push_u32_le(t.to_u32())
+            h.push_bytes([if o.level is .Maximum { 2 } else if o.level is .Fast { 4 } else { 0 }, 0])
+            h
+        },
+        .Bzip2 => ['B', 'Z', 'h', '0' + bz_level.to_u8()],
+        .Xz => {
+            let h: Vec<u8> = [0xfd, '7', 'z', 'X', 'Z', 0, 0, 4]
+            h.push_u32_le(std.hash.crc32([0u8, 4]))
+            h
+        },
+        _ => [],
+    }
+    out.write(0, head)?
+    at = head.len()
+    let bits = HighBits { out: [] }
+    let all: u32 = 0
+    let count: u64 = 0
+    let index: Vec<(u64, u64)> = []
+    // What is before the next block, for Deflate.
+    let before: u64 = 0
+    let more = true
+    let grow: u64 = 1
+    while more {
+        // BZip2 decides itself where its blocks end.
+        let want = before + size * jobs * (if method is .Bzip2 { 2 } else { 1 }) * grow
+        s.fill(d, want, mut buf)?
+        more = buf.len() >= want
+        let cuts: Vec<(u64, u64)> = []
+        let from = before
+        while from < buf.len() && cuts.len() < jobs * 2 {
+            let to = if method is .Bzip2 { bz_cut(buf.view_of(), from, bz_level) } else { std.num.min(from + size, buf.len()) }
+            // A block that only the end of the buffer cuts waits for the rest.
+            if method is .Bzip2 && more && to == buf.len() { break }
+            cuts.push((from, to))
+            from = to
+        }
+        let last = !more && from == buf.len()
+        if !last { more = true }
+        if cuts.is_empty() && !last {
+            // Long runs of one byte: a block of BZip2 can hold fifty times its size.
+            grow += 1
+            continue
+        }
+        grow = 1
+        let view = buf.view_of()
+        let end = buf.len()
+        for r in std.tasks.par_map_dynamic(cuts, 1, { c => squeeze(view, c.0, c.1, method, dict, o.level, last && c.1 == end) }) {
+            if !r.problem.is_empty() { fail Failed { message: r.problem.clone() } }
+            if r.bz is .Some(b) {
+                bits.join(b)
+                all = (all << 1 | all >> 31) ^ b.crc
+                out.write(at, bits.out)?
+                at += bits.out.len()
+                bits.out.clear()
+            } else {
+                out.write(at, r.data)?
+                at += r.data.len()
+            }
+            if method is .Gzip { all = joined_crc(all, r.crc, r.len) }
+            if method is .Xz { index.push((r.crc64, r.len)) }
+            count += r.len
+        }
+        before = if method is .Gzip { std.num.min(from, WINDOW) } else { 0 }
+        buf.consume(from - before)
+        if last { break }
+    }
+    let tail: Vec<u8> = []
+    match method {
+        .Gzip => {
+            // An empty file has no block that ends the stream.
+            if count == 0 { tail.push_bytes([3, 0]) }
+            tail.push_u32_le(all)
+            tail.push_u32_le((count & 0xffff_ffff).to_u32())
+        },
+        .Bzip2 => {
+            for v in [0x17u64, 0x72, 0x45, 0x38, 0x50, 0x90] { bits.put(v, 8) }
+            bits.put((all >> 16).to_u64(), 16)
+            bits.put((all & 0xffff).to_u64(), 16)
+            bits.end()
+            tail.push_bytes(bits.out)
+        },
+        .Xz => {
+            let k: Vec<u8> = [0]
+            push_xz(mut k, index.len())
+            for (packed, len) in index {
+                push_xz(mut k, packed)
+                push_xz(mut k, len)
+            }
+            while k.len() % 4 != 0 { k.push_byte(0) }
+            tail.push_bytes(k)
+            tail.push_u32_le(std.hash.crc32(k))
+            let f: Vec<u8> = []
+            f.push_u32_le((k.len() / 4).to_u32())
+            f.push_bytes([0, 4])
+            tail.push_u32_le(std.hash.crc32(f))
+            tail.push_bytes(f)
+            tail.push_bytes(['Y', 'Z'])
+        },
+        _ => { if count == 0 { tail.push_bytes(std.compress.zstd.compress([])) } },
+    }
+    out.write(at, tail)?
+}
+
+priv fn push_xz(mut out: Vec<u8>, v: u64) {
+    let n = v
+    while n >= 128 {
+        out.push_byte((n & 127 | 128).to_u8())
+        n >>= 7
+    }
+    out.push_byte(n.to_u8())
+}
+
+priv fn squeeze(all: [u8], from: u64, to: u64, method: Method, dict: u64, level: Level, last: bool) -> Squeezed needs { Watch } {
+    let data = all[from..to]
+    let out = Squeezed { data: [], crc: 0, len: data.len() }
+    match method {
+        .Gzip => {
+            let start = from - std.num.min(from, WINDOW)
+            out.data = deflate(all[start..to], from - start, last, level)
+            out.crc = std.hash.crc32(data)
+        },
+        .Bzip2 => { out.bz = .Some(bz_block(data)) },
+        .Xz => {
+            let packed = lzma2(data, dict, level) catch { e => { out.problem = e.message.clone(); return out } }
+            packed.push_byte(0)
+            let bits: u64 = 0
+            while 1u64 << bits < dict { bits += 1 }
+            // The header of the block, with both sizes, so that others can unpack the blocks side by side.
+            let h: Vec<u8> = [0, 0xc0]
+            push_xz(mut h, packed.len())
+            push_xz(mut h, data.len())
+            h.push_bytes([0x21, 1, (2 * (bits - 12)).to_u8()])
+            while h.len() % 4 != 0 { h.push_byte(0) }
+            h[0] = (h.len() / 4).to_u8()
+            h.push_u32_le(std.hash.crc32(h))
+            // The size for the index does not count the zeros.
+            out.crc64 = h.len() + packed.len() + 8
+            out.data = h
+            out.data.push_bytes(packed)
+            while out.data.len() % 4 != 0 { out.data.push_byte(0) }
+            out.data.push_u64_le(crc64(data))
+        },
+        _ => {
+            let bits: u64 = 10
+            while bits < 23 && 1u64 << bits < dict { bits += 1 }
+            let e = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: bits, checksum: true, content_size: .Some(data.len()) })
+            e.push(data, mut out.data)
+            let done = try std.compress.zstd.Encoder.finish(move e, mut out.data)
+            if done is .Err(_) { out.problem = "Zstandard could not pack the data" }
+        },
+    }
+    out
+}
+
+priv fn crc64(b: [u8]) -> u64 {
+    let f = Frame.new()
+    f.sum64(b)
+}
+
+/// The header of a file or a folder. A long name, a large size and the exact time go into a note in front of it.
+@overflow(wrap)
+pub fn tar_header(mut out: std.bytes.Bytes, name: str, folder: bool, size: u64, seconds: i64, nanos: i64, mode: Option<u32>) {
+    let full = if folder { "$name/" } else { name.clone() }
+    let note: Vec<u8> = []
+    let plain = std.bytes.of_str(full).all({ c => c < 0x80 })
+    if full.len() > 100 || !plain { push_note(mut note, "path", full) }
+    if size >= 0x2_0000_0000 { push_note(mut note, "size", "$size") }
+    if nanos != 0 || seconds < 0 {
+        let digits = "$nanos"
+        while digits.len() < 9 { digits = "0$digits" }
+        // A time before 1970 counts back from the next second.
+        if seconds >= 0 { push_note(mut note, "mtime", "$seconds.$digits") } else { push_note(mut note, "mtime", "$seconds") }
+    }
+    if !note.is_empty() { tar_note(mut out, note) }
+    tar_block(mut out, full, if folder { '5' } else { '0' }, if folder { 0 } else { size }, std.num.max(seconds, 0).to_u64(), mode ?? if folder { 0o755 } else { 0o644 })
+}
+
+/// Notes about the next entry.
+pub fn tar_note(mut out: std.bytes.Bytes, note: Vec<u8>) {
+    tar_block(mut out, "PaxHeader", 'x', note.len(), 0, 0o644)
+    out.push_bytes(note)
+    out.resize(out.len() + (512 - note.len() % 512) % 512, 0)
+}
+
+pub fn push_note(mut out: Vec<u8>, key: str, value: str) {
+    let rest = key.len() + value.len() + 3
+    let len = rest + 1
+    while "$len".len() + rest != len { len += 1 }
+    out.push_str("$len $key=$value\n")
+}
+
+priv fn tar_block(mut out: std.bytes.Bytes, name: str, kind: u8, size: u64, time: u64, mode: u32) {
+    let b: [u8; 512] = [0; 512]
+    let n = std.bytes.of_str(name)
+    for i in 0..std.num.min(n.len(), 100) { b[i] = n[i] }
+    octal(mut b, 100, 7, mode.to_u64())
+    octal(mut b, 108, 7, 0)
+    octal(mut b, 116, 7, 0)
+    octal(mut b, 124, 11, if size >= 0x2_0000_0000 { 0 } else { size })
+    octal(mut b, 136, 11, std.num.min(time, 0x1_ffff_ffff))
+    b[156] = kind
+    for i in 0..5 { b[257 + i] = std.bytes.of_str("ustar")[i] }
+    b[263] = '0'
+    b[264] = '0'
+    tar_seal(mut b)
+    out.push_bytes(b)
+}
+
+pub fn octal(mut b: [u8; 512], at: u64, digits: u64, v: u64) {
+    for i in 0..digits { b[at + digits - 1 - i] = '0' + ((v >> (3 * i)) & 7).to_u8() }
+    b[at + digits] = 0
+}
+
+/// Writes the checksum.
+pub fn tar_seal(mut b: [u8; 512]) {
+    for i in 148..156 { b[i] = ' ' }
+    let sum: u64 = 0
+    for v in b { sum += v.to_u64() }
+    octal(mut b, 148, 6, sum)
+    b[155] = ' '
+}

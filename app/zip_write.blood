@@ -1,0 +1,373 @@
+/// Writing a ZIP. Large files are packed in pieces and small ones side by side.
+namespace arc
+
+priv const PIECE_SIZE: u64 = 262_144
+
+priv struct Piece { item: u64, span: Span, last: bool, salt: Vec<u8> }
+
+priv struct Packed { data: Vec<u8>, crc: u32, problem: str, key: Option<Crypt> = .None, check: [u8; 2] = [0; 2] }
+
+/// What is known about an entry when its data is complete.
+@derive(Copy)
+priv struct Stored { at: u64, packed: u64, crc: u32, method: u64 = 8, locked: bool = false }
+
+pub struct ZipOut {
+    /// Finished bytes that were not written yet, and where they belong.
+    buf: std.bytes.Bytes
+    base: u64 = 0
+    /// The directory so far.
+    dir: std.bytes.Bytes
+    count: u64 = 0
+    now: Stored = Stored { at: 0, packed: 0, crc: 0 }
+    key: Option<Crypt> = .None
+}
+
+pub fn ZipOut.new() -> ZipOut { ZipOut { buf: std.bytes.Bytes.new(), dir: std.bytes.Bytes.new() } }
+
+priv fn pack_piece(p: Piece, o: PackOptions) -> Packed needs { Watch, std.sys.Fs } {
+    if p.span.len == 0 { return Packed { data: [], crc: 0, problem: "" } }
+    // The packer may refer to what is right before the piece.
+    let before = if o.level is .Store { 0 } else { std.num.min(p.span.at, WINDOW) }
+    let data = std.bytes.Bytes.with_capacity(before + p.span.len)
+    let read = try read_span(Span { path: p.span.path.clone(), at: p.span.at - before, len: before + p.span.len }, mut data)
+    if read is .Err(e) { return Packed { data: [], crc: 0, problem: e.message.clone() } }
+    let all = data.view_of()
+    let out = Packed { data: [], crc: std.hash.crc32(all[before..all.len()]), problem: "" }
+    if o.level is .Store { out.data.push_bytes(all) } else { out.data = deflate(all, before, p.last, o.level) }
+    if !p.salt.is_empty() && o.password is .Some(word) {
+        // Making a key takes long, so it is done here, side by side.
+        let (c, check) = zip_keys(word, 3, p.salt)
+        out.key = .Some(c)
+        out.check = check
+    }
+    out
+}
+
+/// Packs files behind what is there already.
+pub fn ZipOut.add(mut z: ZipOut, out: NewFile, items: Vec<Item>, o: PackOptions, mut report: Report) needs { Watch, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Failed } {
+    let most = o.jobs()
+    let next: u64 = 0
+    let at: u64 = 0
+    while next < items.len() {
+        // Enough work for all threads; many small files make one round.
+        let round: Vec<Piece> = []
+        let size: u64 = 0
+        while next < items.len() && size < most * PIECE_SIZE && round.len() < 64 * most {
+            let item = items[next]
+            let len = std.num.min(item.size - at, PIECE_SIZE)
+            let last = at + len == item.size
+            let salt: Vec<u8> = if o.password is .Some(_) && at == 0 && item.size > 0 { random_bytes(16)? } else { [] }
+            round.push(Piece { item: next, span: Span { path: item.path.clone(), at, len }, last, salt })
+            size += len
+            at += len
+            if last {
+                next += 1
+                at = 0
+            }
+        }
+        let results = std.tasks.par_map_dynamic(round, 1, { p => pack_piece(p, o) })
+        for k in 0..round.len() {
+            let r = results[k]
+            let p = round[k]
+            let item = items[p.item]
+            if !r.problem.is_empty() { fail Failed { message: r.problem.clone() } }
+            if p.span.at == 0 {
+                z.begin(item, o)
+                if r.key is .Some(c) {
+                    z.key = .Some(c.duplicate())
+                    z.buf.push_bytes(p.salt)
+                    z.buf.push_bytes(r.check)
+                    z.now.packed = 18
+                }
+            }
+            let from = z.buf.len()
+            z.buf.push_bytes(r.data)
+            if z.now.locked { z.lock(from) }
+            z.now.packed += r.data.len()
+            z.now.crc = joined_crc(z.now.crc, r.crc, p.span.len)
+            if p.last { z.end(out, item)? }
+        }
+        if z.buf.len() >= CHUNK { z.flush(out)? }
+    }
+    for item in items {
+        if item.folder { continue }
+        report.files += 1
+        report.bytes += item.size
+    }
+}
+
+/// Encrypts what was just added.
+priv fn ZipOut.lock(mut z: ZipOut, from: u64) {
+    let c = std.mem.replace(mut z.key, Option.None)
+    if c is .Some(x) {
+        let y = move x
+        let end = z.buf.len()
+        y.apply(mut z.buf.slice_mut(from, end))
+        z.key = .Some(y)
+    }
+}
+
+/// Leaves room for the header, which is written when the size of the packed data is known.
+priv fn ZipOut.begin(mut z: ZipOut, item: Item, o: PackOptions) {
+    z.now = Stored { at: z.base + z.buf.len(), packed: 0, crc: 0 }
+    z.now.method = if item.size == 0 || o.level is .Store { 0 } else { 8 }
+    z.now.locked = item.size > 0 && o.password is .Some(_)
+    z.key = .None
+    z.buf.resize(z.buf.len() + 30 + zip_name(item).len() + local_extra(item, z.now).len(), 0)
+}
+
+priv fn ZipOut.end(mut z: ZipOut, out: NewFile, item: Item) needs { Watch, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    if z.key is .Some(c) && c.mac is .Some(m) {
+        z.buf.push_bytes(m.finish()[0..10])
+        z.now.packed += 10
+    }
+    let s = z.now
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(0x0403_4b50)
+    common_header(mut head, item, s)
+    let name = zip_name(item)
+    let extra = local_extra(item, s)
+    head.push_u16_le(name.len().to_u16())
+    head.push_u16_le(extra.len().to_u16())
+    head.push_str(name)
+    head.push_bytes(extra)
+    if s.at >= z.base {
+        z.buf.copy_from_slice(s.at - z.base, head, 0, head.len())
+    } else {
+        out.write(s.at, head)?
+    }
+    z.record(item, s)
+}
+
+priv fn ZipOut.flush(mut z: ZipOut, out: NewFile) needs { Watch, std.sys.Fs } fails { Failed } {
+    out.write(z.base, z.buf)?
+    z.base += z.buf.len()
+    z.buf.clear()
+}
+
+priv fn zip_name(item: Item) -> str { if item.folder { "${item.name}/" } else { item.name.clone() } }
+
+/// Whether the sizes may not fit in 32 bits. It must be known before the data is packed.
+priv fn is_big(item: Item) -> bool { item.size >= 0xf000_0000 }
+
+/// The sizes when they are big, the time in UTC, and how the data is encrypted.
+priv fn local_extra(item: Item, s: Stored) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if is_big(item) {
+        out.push_u16_le(1)
+        out.push_u16_le(16)
+        out.push_u64_le(item.size)
+        out.push_u64_le(s.packed)
+    }
+    push_time(mut out, item)
+    push_lock(mut out, s)
+    out
+}
+
+/// AES-256, the second version, which leaves out the checksum of the plain data.
+priv fn push_lock(mut out: Vec<u8>, s: Stored) {
+    if !s.locked { return }
+    out.push_u16_le(0x9901)
+    out.push_u16_le(7)
+    out.push_u16_le(2)
+    out.push_bytes(['A', 'E', 3])
+    out.push_u16_le(s.method.to_u16())
+}
+
+priv fn push_time(mut out: Vec<u8>, item: Item) {
+    let seconds = if item.modified.ns < 0 { -1 } else { item.modified.ns / 1_000_000_000 }
+    if seconds < 0 || seconds > 0x7fff_ffff { return }
+    out.push_u16_le(0x5455)
+    out.push_u16_le(5)
+    out.push_byte(1)
+    out.push_u32_le(seconds.to_u32())
+}
+
+/// The fields that both headers of an entry have in common.
+priv fn common_header(mut b: std.bytes.Bytes, item: Item, s: Stored) needs { std.sys.Clock } {
+    let (date, time) = to_dos(item.modified)
+    b.push_u16_le(if s.locked { 51 } else if is_big(item) { 45 } else { 20 })
+    b.push_u16_le(if s.locked { 0x801 } else { 0x800 })
+    b.push_u16_le(if s.locked { 99 } else { s.method.to_u16() })
+    b.push_u16_le(time.to_u16())
+    b.push_u16_le(date.to_u16())
+    b.push_u32_le(if s.locked { 0 } else { s.crc })
+    b.push_u32_le(if is_big(item) { 0xffff_ffff } else { s.packed.to_u32() })
+    b.push_u32_le(if is_big(item) { 0xffff_ffff } else { item.size.to_u32() })
+}
+
+/// Adds an entry to the directory.
+priv fn ZipOut.record(mut z: ZipOut, item: Item, s: Stored) needs { std.sys.Clock } {
+    let far = s.at >= 0xffff_ffff
+    let extra: Vec<u8> = []
+    if is_big(item) || far {
+        extra.push_u16_le(1)
+        extra.push_u16_le(if is_big(item) && far { 24 } else if far { 8 } else { 16 })
+        if is_big(item) {
+            extra.push_u64_le(item.size)
+            extra.push_u64_le(s.packed)
+        }
+        if far { extra.push_u64_le(s.at) }
+    }
+    push_time(mut extra, item)
+    push_lock(mut extra, s)
+    let name = zip_name(item)
+    z.dir.push_u32_le(0x0201_4b50)
+    // The attributes of an entry that is replaced come with the system that they are from.
+    let attributes = item.attributes ?? if item.folder { 0x10 } else { 0x20 }
+    z.dir.push_u16_le(if attributes >> 16 != 0 { 0x32d } else { 45 })
+    common_header(mut z.dir, item, s)
+    z.dir.push_u16_le(name.len().to_u16())
+    z.dir.push_u16_le(extra.len().to_u16())
+    // No comment, the first disk, no internal attributes.
+    z.dir.push_u16_le(0)
+    z.dir.push_u32_le(0)
+    z.dir.push_u32_le(attributes)
+    z.dir.push_u32_le(if far { 0xffff_ffff } else { s.at.to_u32() })
+    z.dir.push_str(name)
+    z.dir.push_bytes(extra)
+    z.count += 1
+}
+
+/// Copies an entry of another archive as it is packed there, perhaps with a new name; `raw` is its record.
+pub fn ZipOut.keep(mut z: ZipOut, out: NewFile, d: Disk, raw: Vec<u8>, e: Entry, new_name: Option<str>) needs { Watch, std.sys.Fs } fails { Failed } {
+    let at = z.base + z.buf.len()
+    let head = std.bytes.Bytes.new()
+    d.exact(e.at, 30, mut head)?
+    if u32_at(head.view_of(), 0) != 0x0403_4b50 { fail Failed { message: "${printable(e.name)}: its header is damaged" } }
+    let names = u16_at(head.view_of(), 26)
+    let extras = u16_at(head.view_of(), 28)
+    d.exact(e.at, 30 + names + extras, mut head)?
+    let b = head.view_of()
+    let record = raw.view_of()
+    let flags = u16_at(record, 8)
+    let name: Vec<u8> = []
+    if new_name is .Some(new) {
+        name.push_str(new)
+        if e.folder { name.push_byte('/') }
+        flags |= 0x800
+    } else {
+        name.push_bytes(b[30..30 + names])
+    }
+    let (extra, big) = kept_extra(b[30 + names..b.len()], new_name is .Some(_), false)
+    z.buf.push_bytes(b[0..6])
+    z.buf.push_u16_le(flags.to_u16())
+    z.buf.push_bytes(b[8..14])
+    // The sizes may be only behind the data; here they are known.
+    let long = big || e.size >= 0xffff_ffff || e.packed >= 0xffff_ffff
+    z.buf.push_bytes(record[16..20])
+    z.buf.push_u32_le(if long { 0xffff_ffff } else { e.packed.to_u32() })
+    z.buf.push_u32_le(if long { 0xffff_ffff } else { e.size.to_u32() })
+    z.buf.push_u16_le(name.len().to_u16())
+    z.buf.push_u16_le((extra.len() + if long { 20 } else { 0 }).to_u16())
+    z.buf.push_bytes(name)
+    if long {
+        z.buf.push_u16_le(1)
+        z.buf.push_u16_le(16)
+        z.buf.push_u64_le(e.size)
+        z.buf.push_u64_le(e.packed)
+    }
+    z.buf.push_bytes(extra)
+    let from = e.at + 30 + names + extras
+    let left = e.packed
+    while left > 0 {
+        let n = std.num.min(left, CHUNK)
+        if d.read(from, n, mut z.buf)? < n { fail ends_early() }
+        from += n
+        left -= n
+        if z.buf.len() >= CHUNK { z.flush(out)? }
+    }
+    if flags & 8 != 0 {
+        z.buf.push_u32_le(0x0807_4b50)
+        z.buf.push_bytes(record[16..20])
+        if long {
+            z.buf.push_u64_le(e.packed)
+            z.buf.push_u64_le(e.size)
+        } else {
+            z.buf.push_u32_le(e.packed.to_u32())
+            z.buf.push_u32_le(e.size.to_u32())
+        }
+    }
+    // The same for the directory.
+    let old_names = u16_at(record, 28)
+    let old_extras = u16_at(record, 30)
+    let (more, _) = kept_extra(record[46 + old_names..46 + old_names + old_extras], new_name is .Some(_), true)
+    let far = at >= 0xffff_ffff
+    let longs: Vec<u8> = []
+    if e.size >= 0xffff_ffff { longs.push_u64_le(e.size) }
+    if e.packed >= 0xffff_ffff { longs.push_u64_le(e.packed) }
+    if far { longs.push_u64_le(at) }
+    if !longs.is_empty() {
+        more.push_u16_le(1)
+        more.push_u16_le(longs.len().to_u16())
+        more.push_bytes(longs)
+    }
+    if new_name is .None {
+        name.clear()
+        name.push_bytes(record[46..46 + old_names])
+    }
+    z.dir.push_bytes(record[0..8])
+    z.dir.push_u16_le(flags.to_u16())
+    z.dir.push_bytes(record[10..20])
+    z.dir.push_u32_le(std.num.min(e.packed, 0xffff_ffff).to_u32())
+    z.dir.push_u32_le(std.num.min(e.size, 0xffff_ffff).to_u32())
+    z.dir.push_u16_le(name.len().to_u16())
+    z.dir.push_u16_le(more.len().to_u16())
+    z.dir.push_bytes(record[32..34])
+    z.dir.push_u16_le(0)
+    z.dir.push_bytes(record[36..42])
+    z.dir.push_u32_le(std.num.min(at, 0xffff_ffff).to_u32())
+    z.dir.push_bytes(name)
+    z.dir.push_bytes(more)
+    z.dir.push_bytes(record[46 + old_names + old_extras..record.len()])
+    z.count += 1
+    if z.buf.len() >= CHUNK { z.flush(out)? }
+}
+
+/// The extra fields without the sizes, and without an old name when there is a new one; and whether sizes were there.
+priv fn kept_extra(b: [u8], renamed: bool, _directory: bool) -> (Vec<u8>, bool) {
+    let out: Vec<u8> = []
+    let big = false
+    let at: u64 = 0
+    while at + 4 <= b.len() {
+        let id = u16_at(b, at)
+        let end = at + 4 + u16_at(b, at + 2)
+        if end > b.len() { break }
+        if id == 1 { big = true } else if !(id == 0x7075 && renamed) { out.push_bytes(b[at..end]) }
+        at = end
+    }
+    (out, big)
+}
+
+/// Writes the directory and the end.
+pub fn ZipOut.close(mut z: ZipOut, out: NewFile, comment: Vec<u8>) needs { Watch, std.sys.Fs } fails { Failed } {
+    let from = z.base + z.buf.len()
+    z.buf.push_bytes(z.dir.view_of())
+    let end = z.base + z.buf.len()
+    let n = z.count
+    let big = n >= 0xffff || end >= 0xffff_ffff
+    if big {
+        z.buf.push_u32_le(0x0606_4b50)
+        z.buf.push_u64_le(44)
+        z.buf.push_u16_le(45)
+        z.buf.push_u16_le(45)
+        z.buf.push_u64_le(0)
+        z.buf.push_u64_le(n)
+        z.buf.push_u64_le(n)
+        z.buf.push_u64_le(end - from)
+        z.buf.push_u64_le(from)
+        z.buf.push_u32_le(0x0706_4b50)
+        z.buf.push_u32_le(0)
+        z.buf.push_u64_le(end)
+        z.buf.push_u32_le(1)
+    }
+    z.buf.push_u32_le(0x0605_4b50)
+    z.buf.push_u32_le(0)
+    z.buf.push_u16_le(if big { 0xffff } else { n.to_u16() })
+    z.buf.push_u16_le(if big { 0xffff } else { n.to_u16() })
+    z.buf.push_u32_le(if big { 0xffff_ffff } else { (end - from).to_u32() })
+    z.buf.push_u32_le(if big { 0xffff_ffff } else { from.to_u32() })
+    z.buf.push_u16_le(comment.len().to_u16())
+    z.buf.push_bytes(comment)
+    z.flush(out)?
+}

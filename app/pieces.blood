@@ -1,0 +1,57 @@
+/// Packing in parallel. The input is cut into pieces that are read, checked and packed by themselves;
+/// only a few of them are in memory at a time.
+namespace arc
+
+/// A part of an input file.
+pub struct Span {
+    pub path: str
+    pub at: u64
+    pub len: u64
+}
+
+/// The checksum of two parts put together, from the checksum of each and the length of the second.
+pub fn joined_crc(first: u32, second: u32, second_len: u64) -> u32 {
+    let shift: u32 = 0x8000_0000
+    let power: u32 = 0x0080_0000
+    let n = second_len
+    while n > 0 {
+        if n & 1 == 1 { shift = times(power, shift) }
+        power = times(power, power)
+        n >>= 1
+    }
+    times(shift, first) ^ second
+}
+
+/// The product of two polynomials modulo the one of CRC-32.
+priv fn times(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    let y = b
+    for i in 0u32..32 {
+        if a & (0x8000_0000u32 >> i) != 0 { out ^= y }
+        y = if y & 1 == 1 { (y >> 1) ^ 0xedb8_8320 } else { y >> 1 }
+    }
+    out
+}
+
+/// Appends exactly the bytes of `s`. A file that became shorter is an error, so the archive never lies about it.
+/// `slow` is for data that takes much longer to pack than to read: the packing tells how far it is.
+pub fn read_span(s: Span, mut into: std.bytes.Bytes, slow: bool = false) needs { Watch, std.sys.Fs } fails { Failed } {
+    let fd = std.sys.Fs.open(s.path, std.sys.OpenHow.Read) catch { e => fail io_failed(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let done: u64 = 0
+    while done < s.len {
+        let got = std.sys.Fs.read_at(fd, s.at + done, s.len - done, mut into) catch { e => fail io_failed(e) }
+        if got == 0 { fail Failed { message: "${printable(s.path)} became shorter meanwhile" } }
+        done += got
+        step(if slow { 0 } else { got })?
+    }
+}
+
+test "the checksum of a whole follows from its parts" {
+    let data: [u8] = b"the quick brown fox jumps over the lazy dog"
+    for cut in 0..data.len() + 1 {
+        let a = std.hash.crc32(data[0..cut])
+        let b = std.hash.crc32(data[cut..data.len()])
+        assert joined_crc(a, b, data.len() - cut) == std.hash.crc32(data)
+    }
+}

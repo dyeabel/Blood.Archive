@@ -1,0 +1,324 @@
+/// Deflate, the method of nearly every ZIP (RFC 1951).
+namespace arc
+
+priv const FAST: u64 = 11
+priv const FAST_SIZE: u64 = 2048
+
+/// A Huffman code. An entry holds the code length (bits 0-3), the number of extra bits (4-7), the kind (8-9)
+/// and the literal or the base value (16-31); 0 stands for a code that is longer than `FAST` or not used.
+priv struct Codes {
+    fast: Vec<u32>
+    counts: [u16; 16] = [0; 16]
+    /// The entries in the order of their codes.
+    sorted: Vec<u32>
+}
+
+priv const LITERAL: u32 = 0
+priv const MATCH: u32 = 1
+priv const END: u32 = 2
+priv const INVALID: u32 = 3
+
+priv const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const DIST_BASE: [u16; 32] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 32769, 49153]
+priv const DIST_EXTRA: [u8; 32] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14]
+priv const LENGTHS_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+@derive(Copy, Eq)
+priv enum Alphabet { Plain, Literals, Distances, WideLiterals, WideDistances }
+
+@derive(Copy, Eq)
+priv enum Phase { Block, Stored, Codes, Done }
+
+pub struct Inflate {
+    /// Deflate64: longer matches from further back.
+    wide: bool = false
+    phase: Phase = .Block
+    last: bool = false
+    bits: u64 = 0
+    count: u64 = 0
+    stored: u64 = 0
+    lit: Codes
+    dist: Codes
+}
+
+pub fn Inflate.new() -> Inflate { Inflate { lit: Codes.new(), dist: Codes.new() } }
+
+pub fn Inflate.start(mut d: Inflate, wide: bool) {
+    d.wide = wide
+    d.phase = .Block
+    d.last = false
+    d.bits = 0
+    d.count = 0
+}
+
+pub fn Inflate.done(d: Inflate) -> bool { d.phase is .Done }
+
+priv fn Codes.new() -> Codes { Codes { fast: Vec.filled(FAST_SIZE, 0u32), sorted: Vec.filled(288, 0u32) } }
+
+priv fn meaning(kind: Alphabet, symbol: u64) -> u32 {
+    let s = symbol.to_u32()
+    match kind {
+        .Plain => s << 16,
+        .Literals | .WideLiterals => {
+            if s < 256 { return s << 16 }
+            if s == 256 { return END << 8 }
+            if s > 285 { return INVALID << 8 }
+            // Its 16 extra bits do not fit in the entry; no other length has 15.
+            if s == 285 && kind is .WideLiterals { return 3 << 16 | MATCH << 8 | 15 << 4 }
+            (LENGTH_BASE[symbol - 257].to_u32() << 16) | (MATCH << 8) | (LENGTH_EXTRA[symbol - 257].to_u32() << 4)
+        },
+        .Distances | .WideDistances => {
+            if s > 31 || (s > 29 && kind is .Distances) { return INVALID << 8 }
+            (DIST_BASE[symbol].to_u32() << 16) | (DIST_EXTRA[symbol].to_u32() << 4)
+        },
+    }
+}
+
+priv fn Codes.build(mut c: Codes, lengths: [u8], kind: Alphabet) fails { Failed } {
+    c.counts = [0; 16]
+    for n in lengths { c.counts[n.to_u64()] += 1 }
+    c.counts[0] = 0
+    let offsets: [u64; 16] = [0; 16]
+    let codes: [u64; 16] = [0; 16]
+    let left: i64 = 1
+    for n in 1..16 {
+        left = left * 2 - c.counts[n].to_i64()
+        if left < 0 { fail damaged() }
+        if n < 15 {
+            offsets[n + 1] = offsets[n] + c.counts[n].to_u64()
+            codes[n + 1] = (codes[n] + c.counts[n].to_u64()) << 1
+        }
+    }
+    std.slice.fill(mut c.fast.view_of_mut(), 0u32)
+    for symbol in 0..lengths.len() {
+        let n = lengths[symbol].to_u64()
+        if n == 0 { continue }
+        let entry = meaning(kind, symbol) | n.to_u32()
+        c.sorted[offsets[n]] = entry
+        offsets[n] += 1
+        if n <= FAST {
+            let at = std.compress.deflate.reverse_bits(codes[n].to_u32(), n).to_u64()
+            while at < FAST_SIZE {
+                c.fast[at] = entry
+                at += 1 << n
+            }
+        }
+        codes[n] += 1
+    }
+}
+
+/// The entry of a code that is longer than `FAST`.
+@inline(never)
+priv fn Codes.slow(c: Codes, bits: u64) -> u32 {
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    for n in 1..16 {
+        code |= (bits >> (n - 1)) & 1
+        let count = c.counts[n].to_u64()
+        if code < first + count { return c.sorted[index + code - first] }
+        index += count
+        first = (first + count) << 1
+        code <<= 1
+    }
+    INVALID << 8 | 1
+}
+
+@inline
+priv fn Codes.look(c: Codes, bits: u64) -> u32 {
+    let e = c.fast[bits & (FAST_SIZE - 1)]
+    if e == 0 { c.slow(bits) } else { e }
+}
+
+@inline
+@overflow(wrap)
+priv fn Inflate.take(mut d: Inflate, mut i: Input, n: u64) -> u64 {
+    if d.count < n {
+        d.bits |= std.bytes.load_u64_le(i.buf.view_of(), i.at) << d.count
+        i.at += (63 - d.count) >> 3
+        d.count |= 56
+    }
+    let v = d.bits & ((1u64 << n) - 1)
+    d.bits >>= n
+    d.count -= n
+    v
+}
+
+/// Unpacks until `w` is full, `i` runs out or the stream ends.
+pub fn Inflate.run(mut d: Inflate, mut w: Window, mut i: Input) -> Need fails { Failed } {
+    if w.copy_len > 0 { w.repeat(w.copy_dist, w.copy_len) }
+    while true {
+        if d.phase is .Done { return .Nothing }
+        if w.pos >= w.limit { return .Room }
+        if i.at > i.safe() || i.buf.is_empty() { return .Input }
+        match d.phase {
+            .Block => {
+                if d.last {
+                    i.at -= d.count >> 3
+                    if i.at > i.real { fail Failed { message: "the packed data ends too early" } }
+                    d.phase = .Done
+                } else {
+                    d.header(mut i)?
+                }
+            },
+            .Stored => {
+                let n = std.num.min(std.num.min(d.stored, w.limit - w.pos), std.num.max(i.real, i.at) - i.at)
+                if n == 0 && d.stored > 0 { return .Input }
+                let _ = std.slice.copy_bytes(mut w.buf.slice_mut(w.pos, w.pos + n), i.buf.view_range(i.at, i.at + n))
+                i.at += n
+                w.pos += n
+                w.known += n
+                d.stored -= n
+                if d.stored == 0 { d.phase = .Block }
+            },
+            _ => { if d.codes(mut w, mut i)? { d.phase = .Block } },
+        }
+    }
+    .Nothing
+}
+
+priv fn Inflate.header(mut d: Inflate, mut i: Input) fails { Failed } {
+    d.last = d.take(mut i, 1) == 1
+    let kind = d.take(mut i, 2)
+    if kind == 3 { fail damaged() }
+    if kind == 0 {
+        let _ = d.take(mut i, d.count & 7)
+        let len = d.take(mut i, 16)
+        if len ^ d.take(mut i, 16) != 0xffff { fail damaged() }
+        i.at -= d.count >> 3
+        d.bits = 0
+        d.count = 0
+        d.stored = len
+        d.phase = .Stored
+        return
+    }
+    d.phase = .Codes
+    let literals: Alphabet = if d.wide { .WideLiterals } else { .Literals }
+    let distances: Alphabet = if d.wide { .WideDistances } else { .Distances }
+    let lengths: [u8; 320] = [0; 320]
+    if kind == 1 {
+        for s in 0..288 { lengths[s] = if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 } }
+        for s in 288..320 { lengths[s] = 5 }
+        d.lit.build(lengths[0..288], literals)?
+        d.dist.build(lengths[288..320], distances)?
+        return
+    }
+    let lits = d.take(mut i, 5) + 257
+    let dists = d.take(mut i, 5) + 1
+    let orders = d.take(mut i, 4) + 4
+    let short: [u8; 19] = [0; 19]
+    for k in 0..orders { short[LENGTHS_ORDER[k].to_u64()] = d.take(mut i, 3).to_u8() }
+    d.lit.build(short[0..19], .Plain)?
+    let at: u64 = 0
+    while at < lits + dists {
+        let e = d.lit.look(d.peek15(mut i))
+        if (e >> 8) & 3 != 0 { fail damaged() }
+        let _ = d.take(mut i, (e & 15).to_u64())
+        let s = (e >> 16).to_u64()
+        if s < 16 {
+            lengths[at] = s.to_u8()
+            at += 1
+            continue
+        }
+        let value: u8 = 0
+        if s == 16 {
+            if at == 0 { fail damaged() }
+            value = lengths[at - 1]
+        }
+        let times = if s == 16 { 3 + d.take(mut i, 2) } else if s == 17 { 3 + d.take(mut i, 3) } else { 11 + d.take(mut i, 7) }
+        if at + times > lits + dists { fail damaged() }
+        for _ in 0..times {
+            lengths[at] = value
+            at += 1
+        }
+    }
+    if lengths[256] == 0 { fail damaged() }
+    d.lit.build(lengths[0..lits], literals)?
+    d.dist.build(lengths[lits..lits + dists], distances)?
+}
+
+@overflow(wrap)
+priv fn Inflate.peek15(mut d: Inflate, mut i: Input) -> u64 {
+    if d.count < 15 {
+        d.bits |= std.bytes.load_u64_le(i.buf.view_of(), i.at) << d.count
+        i.at += (63 - d.count) >> 3
+        d.count |= 56
+    }
+    d.bits
+}
+
+/// Literals and matches; `true` at the end of the block.
+@overflow(wrap)
+priv fn Inflate.codes(mut d: Inflate, mut w: Window, mut i: Input) -> bool fails { Failed } {
+    let safe = i.safe()
+    let bits = d.bits
+    let count = d.count
+    let at = i.at
+    let ended = false
+    let bad = false
+    let src = i.buf.view_of()
+    let start = w.pos
+    let pos = start
+    let known = w.known - start
+    let limit = w.limit
+    let ring = w.dict + SLACK
+    let dst = w.buf.view_of_mut()
+    let lit = d.lit.fast.view_of()
+    let far = d.dist.fast.view_of()
+    let cut: u64 = 0
+    let cut_dist: u64 = 0
+    while at <= safe && pos < limit {
+        if count < 48 {
+            bits |= std.bytes.load_u64_le(src, at) << count
+            at += (63 - count) >> 3
+            count |= 56
+        }
+        let e = lit[bits & (FAST_SIZE - 1)]
+        if e == 0 { e = d.lit.slow(bits) }
+        let n = (e & 15).to_u64()
+        bits >>= n
+        count -= n
+        let kind = (e >> 8) & 3
+        if kind == LITERAL {
+            dst[pos] = (e >> 16).to_u8()
+            pos += 1
+            continue
+        }
+        if kind == MATCH {
+            let extra = ((e >> 4) & 15).to_u64()
+            if extra == 15 { extra = 16 }
+            let len = (e >> 16).to_u64() + (bits & ((1u64 << extra) - 1))
+            bits >>= extra
+            count -= extra
+            let f = far[bits & (FAST_SIZE - 1)]
+            if f == 0 { f = d.dist.slow(bits) }
+            if (f >> 8) & 3 != 0 { bad = true; break }
+            let m = (f & 15).to_u64()
+            let more = ((f >> 4) & 15).to_u64()
+            let dist = (f >> 16).to_u64() + ((bits >> m) & ((1u64 << more) - 1))
+            bits >>= m + more
+            count -= m + more
+            if dist > known + pos { bad = true; break }
+            if len > limit - pos {
+                cut = len - (limit - pos)
+                cut_dist = dist
+                len = limit - pos
+            }
+            repeat(mut dst, ring, pos, dist, len)
+            pos += len
+            continue
+        }
+        if kind == END { ended = true } else { bad = true }
+        break
+    }
+    if bad { fail damaged() }
+    d.bits = bits
+    d.count = count
+    i.at = at
+    w.pos = pos
+    w.known = known + pos
+    w.copy_len = cut
+    w.copy_dist = cut_dist
+    ended
+}

@@ -1,0 +1,350 @@
+/// Installers of Windows programs: a small database that says where the files of its cabinets belong.
+namespace arc
+
+// The container: a small file system with a table of sectors, as old Office documents have.
+
+priv struct Ole { sector: u64, fat: Vec<u32>, mini_fat: Vec<u32>, mini: Vec<(u64, u64)>, mini_limit: u64, streams: Vec<(str, Vec<(u64, u64)>)> }
+
+pub fn is_ole(b: [u8]) -> bool { b.len() >= 8 && u64_at(b, 0) == 0xe11a_b1a1_e011_cfd0 }
+
+/// Where the sectors of a chain are, as far as `size` goes.
+priv fn ole_chain(fat: Vec<u32>, start: u64, sector: u64, base: u64, size: u64) -> Vec<(u64, u64)> fails { Failed } {
+    let out: Vec<(u64, u64)> = []
+    let k = start
+    let left = size
+    let steps: u64 = 0
+    while left > 0 && k < 0xffff_fffa {
+        steps += 1
+        if k >= fat.len() || steps > fat.len() { fail bad("a chain of sectors is damaged") }
+        let n = std.num.min(sector, left)
+        push_place(mut out, base + k * sector, n)
+        left -= n
+        k = fat[k].to_u64()
+    }
+    if left > 0 && size != NONE { fail ends_early() }
+    out
+}
+
+priv fn read_ole(d: Disk) -> Ole needs { Watch, std.sys.Fs } fails { Failed } {
+    let h = read_place(d, 0, 512)?
+    let shift = u16_at(h, 30)
+    if (shift != 9 && shift != 12) || u16_at(h, 32) != 6 { fail bad("the file has a wrong sector size") }
+    let sector = 1u64 << shift
+    let own = d.parts[0].len
+    let most = own / sector + 1
+    // The list of the sectors that hold the table: the start is in the header.
+    let list: Vec<u64> = []
+    for i in 0..109 { if u32_at(h, 76 + 4 * i) < 0xffff_fffa { list.push(u32_at(h, 76 + 4 * i)) } }
+    let next = u32_at(h, 68)
+    let steps: u64 = 0
+    while next < 0xffff_fffa {
+        steps += 1
+        if steps > most { fail bad("a chain of sectors is damaged") }
+        let b = read_place(d, (next + 1) * sector, sector)?
+        for i in 0..sector / 4 - 1 { if u32_at(b, 4 * i) < 0xffff_fffa { list.push(u32_at(b, 4 * i)) } }
+        next = u32_at(b, sector - 4)
+    }
+    if list.len() > most { fail bad("a chain of sectors is damaged") }
+    let o = Ole { sector, fat: [], mini_fat: [], mini: [], mini_limit: u32_at(h, 56), streams: [] }
+    for s in list {
+        let b = read_place(d, (s + 1) * sector, sector)?
+        for i in 0..sector / 4 { o.fat.push(u32_at(b, 4 * i).to_u32()) }
+    }
+    let dirs = read_parts(d, ole_chain(o.fat, u32_at(h, 48), sector, sector, NONE)?)?
+    let count = dirs.len() / 128
+    if count == 0 { fail bad("the file has no list of its streams") }
+    let mini_raw = read_parts(d, ole_chain(o.fat, u32_at(h, 60), sector, sector, NONE)?)?
+    for i in 0..mini_raw.len() / 4 { o.mini_fat.push(u32_at(mini_raw, 4 * i).to_u32()) }
+    o.mini = ole_chain(o.fat, u32_at(dirs, 116), sector, sector, u32_at(dirs, 120))?
+    // The streams of the root are a tree; those of other folders do not matter here.
+    let waiting: Vec<u64> = [u32_at(dirs, 76)]
+    let seen: Set<u64> = Set.new<u64>()
+    while (try waiting.pop()) is .Ok(k) {
+        if k >= count || !seen.insert(k) { continue }
+        let e = dirs.view_of()[128 * k..128 * k + 128]
+        waiting.push(u32_at(e, 68))
+        waiting.push(u32_at(e, 72))
+        if e[66] != 2 { continue }
+        let name = msi_stream_name(e[0..std.num.min(u16_at(e, 64), 64) - std.num.min(u16_at(e, 64), 2)])
+        // Files with small sectors keep garbage in the upper half of the size.
+        let size = if shift == 9 { u32_at(e, 120) } else { u64_at(e, 120) }
+        let start = u32_at(e, 116)
+        let parts: Vec<(u64, u64)> = []
+        if size == 0 {
+            parts = []
+        } else if size < o.mini_limit {
+            for p in ole_chain(o.mini_fat, start, 64, 0, size)? { for q in part_of_parts(o.mini, p.0, p.1)? { push_place(mut parts, q.0, q.1) } }
+        } else {
+            parts = ole_chain(o.fat, start, sector, sector, size)?
+        }
+        o.streams.push((name, parts))
+    }
+    o
+}
+
+/// The database packs two letters into one, and marks its tables with a letter in front.
+priv fn msi_stream_name(b: [u8]) -> str {
+    let letters: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
+    let out: Vec<u16> = []
+    for i in 0..b.len() / 2 {
+        let c = u16_at(b, 2 * i)
+        if c >= 0x3800 && c < 0x4800 {
+            out.push(letters.byte((c - 0x3800) & 63).to_u16())
+            out.push(letters.byte((c - 0x3800) >> 6).to_u16())
+        } else if c >= 0x4800 && c < 0x4840 {
+            out.push(letters.byte(c - 0x4800).to_u16())
+        } else if c == 0x4840 {
+            out.push(0x24)
+        } else {
+            out.push(c.to_u16())
+        }
+    }
+    from_utf16(out)
+}
+
+priv fn Ole.find(o: Ole, name: str) -> Option<Vec<(u64, u64)>> {
+    for (n, parts) in o.streams { if n == name { return .Some(parts.clone()) } }
+    .None
+}
+
+// The database.
+
+priv struct MsiColumn { name: str, text: bool, width: u64 }
+priv struct Msi { ole: Ole, texts: Vec<str>, wide: bool, columns: Vec<(str, MsiColumn)> }
+
+/// A table by its columns; numbers are kept as text, too, since only a few are needed.
+priv struct MsiTable { names: Vec<str>, rows: Vec<Vec<str>> }
+
+priv fn MsiTable.cell(t: MsiTable, row: u64, name: str) -> str {
+    for k in 0..t.names.len() { if t.names[k] == name { return t.rows[row][k].clone() } }
+    ""
+}
+
+priv fn MsiTable.number(t: MsiTable, row: u64, name: str) -> u64 {
+    let s = t.cell(row, name)
+    let v: u64 = 0
+    if s.len() > 10 { return 0 }
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return 0 }
+        v = v * 10 + (s.byte(i) - '0').to_u64()
+    }
+    v
+}
+
+priv fn open_msi(d: Disk) -> Msi needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    let m = Msi { ole: read_ole(d)?, texts: [""], wide: false, columns: [] }
+    let .Some(pool_at) = m.ole.find("$$_StringPool") else { fail bad("this is not an installer") }
+    let pool = read_parts(d, pool_at)?
+    let data = read_parts(d, m.ole.find("$$_StringData") ?? [])?
+    let head = n32(pool, 0)?
+    m.wide = head & 0x8000_0000 != 0
+    let page = (head & 0x7fff_ffff).to_u32()
+    let at: u64 = 0
+    let k: u64 = 1
+    while 4 * k + 4 <= pool.len() {
+        let len = u16_at(pool, 4 * k)
+        // A long text needs two places for its length.
+        if len == 0 && u16_at(pool, 4 * k + 2) != 0 && 4 * k + 8 <= pool.len() {
+            k += 1
+            len = u16_at(pool, 4 * k + 2) << 16 | u16_at(pool, 4 * k)
+            m.texts.push("")
+        }
+        let raw = cut(data, at, len)?
+        m.texts.push(if raw.all({ c => c < 0x80 }) || page == 65_001 { std.text.from_utf8_lossy(raw) } else { Host.decode(if page == 0 { 1252 } else { page }, raw) })
+        at += len
+        k += 1
+    }
+    let own: Vec<MsiColumn> = [MsiColumn { name: "Table", text: true, width: m.reference() }, MsiColumn { name: "Number", text: false, width: 2 }, MsiColumn { name: "Name", text: true, width: m.reference() }, MsiColumn { name: "Type", text: false, width: 2 }]
+    let t = m.rows(d, "_Columns", own)?
+    for i in 0..t.rows.len() {
+        let kind = t.number(i, "Type")
+        let binary = kind & 0x0f00 & ~0x0200u64 == 0x0900 && kind & 0xff == 0
+        let text = kind & 0x0800 != 0 && !binary
+        let width: u64 = if text { m.reference() } else if binary || kind & 0xff <= 2 { 2 } else { 4 }
+        m.columns.push((t.cell(i, "Table"), MsiColumn { name: t.cell(i, "Name"), text, width }))
+    }
+    m
+}
+
+priv fn Msi.reference(m: Msi) -> u64 { if m.wide { 3 } else { 2 } }
+
+/// Tables are stored column by column.
+priv fn Msi.rows(m: Msi, d: Disk, table: str, columns: Vec<MsiColumn>) -> MsiTable needs { Watch, std.sys.Fs } fails { Failed } {
+    let t = MsiTable { names: columns.map({ c => c.name.clone() }), rows: [] }
+    let .Some(parts) = m.ole.find("$$$table") else { return t }
+    let b = read_parts(d, parts)?
+    let row: u64 = 0
+    for c in columns { row += c.width }
+    if row == 0 { return t }
+    let count = b.len() / row
+    for _ in 0..count { t.rows.push([]) }
+    let at: u64 = 0
+    for c in columns {
+        for i in 0..count {
+            let v = u16_at(b, at)
+            if c.width == 3 { v |= b[at + 2].to_u64() << 16 }
+            if c.width == 4 { v = u32_at(b, at) }
+            at += c.width
+            if c.text {
+                t.rows[i].push(if v < m.texts.len() { m.texts[v].clone() } else { "" })
+            } else {
+                // Zero stands for nothing, and negative numbers do not matter here.
+                let zero = if c.width == 4 { 0x8000_0000u64 } else { 0x8000 }
+                t.rows[i].push(if v >= zero { "${v - zero}" } else { "" })
+            }
+        }
+    }
+    t
+}
+
+priv fn Msi.table(m: Msi, d: Disk, name: str) -> MsiTable needs { Watch, std.sys.Fs } fails { Failed } {
+    let columns: Vec<MsiColumn> = []
+    for (t, c) in m.columns { if t == name { columns.push(MsiColumn { name: c.name.clone(), text: c.text, width: c.width }) } }
+    m.rows(d, name, columns)?
+}
+
+/// The cabinets with the number of their last file, in that order.
+priv fn Msi.media(m: Msi, d: Disk) -> Vec<(u64, str)> needs { Watch, std.sys.Fs } fails { Failed } {
+    let t = m.table(d, "Media")?
+    let out: Vec<(u64, str)> = []
+    for i in 0..t.rows.len() {
+        let last = t.number(i, "LastSequence")
+        let k = out.len()
+        while k > 0 && out[k - 1].0 > last { k -= 1 }
+        out.insert(k, (last, t.cell(i, "Cabinet"))) catch { _ => () }
+    }
+    if out.is_empty() && m.ole.find("MergeModule.CABinet") is .Some(_) { out.push((NONE, "#MergeModule.CABinet")) }
+    out
+}
+
+/// The database and the cabinets that lie next to it.
+pub fn msi_files(d: Disk, path: str) -> Vec<str> needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    let m = open_msi(d)?
+    let out: Vec<str> = [path.clone()]
+    let waiting: Vec<str> = []
+    for (_, name) in m.media(d)? { if !name.starts_with("#") && m.ole.find(name) is .None { waiting.push(name.clone()) } }
+    let seen: Set<str> = Set.new<str>()
+    while (try waiting.pop()) is .Ok(name) {
+        if !seen.insert(std.text.lower(name)) || seen.len() > 1000 { continue }
+        if neighbour(path, name)? is .Some(file) { out.push(file) }
+    }
+    out
+}
+
+/// "SHORT~1.TXT|Long name.txt" gives "Long name.txt".
+priv fn long_name(name: str) -> str {
+    let parts = name.split("|")
+    parts[parts.len() - 1].clone()
+}
+
+/// The folder where the files of a directory go.
+priv fn msi_folder(folders: Map<str, (str, str)>, id: str) -> str {
+    let path = ""
+    let k = id.clone()
+    // Damaged ones may lead back to themselves.
+    for _ in 0..MOST_DEPTH + 1 {
+        let .Ok(f) = try folders.get(k) else { break }
+        // "target:source"; a dot stands for the folder above.
+        let name = long_name(f.1.split(":")[0]).replace("/", "_").replace("\\", "_")
+        let root = f.0.is_empty() || f.0 == k
+        if name != "." && !name.is_empty() && !(root && name == "SourceDir") { path = if path.is_empty() { name } else { "$name/$path" } }
+        if root { break }
+        k = f.0.clone()
+    }
+    path
+}
+
+pub fn read_msi(d: Disk, mut x: Index, how: Names) needs { Host, Watch, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let m = open_msi(d)?
+    let files = m.table(d, "File")?
+    if files.rows.is_empty() {
+        // A patch, or a database without files: show what it consists of.
+        for (name, parts) in m.ole.streams {
+            // The tables themselves.
+            if name.starts_with("$$") { continue }
+            x.add(Entry { name: joined("", printable(name)), size: parts_size(parts), packed: NONE, parts: if parts.is_empty() { [(0, 0)] } else { parts.clone() } })?
+        }
+        return
+    }
+    let folders: Map<str, (str, str)> = Map.new()
+    let t = m.table(d, "Directory")?
+    for i in 0..t.rows.len() { let _ = folders.insert(t.cell(i, "Directory"), (t.cell(i, "Directory_Parent"), t.cell(i, "DefaultDir"))) }
+    let components: Map<str, str> = Map.new()
+    let c = m.table(d, "Component")?
+    for i in 0..c.rows.len() { let _ = components.insert(c.cell(i, "Component"), c.cell(i, "Directory_")) }
+    let media = m.media(d)?
+    // The files of each cabinet by their names, where the cabinet can be read.
+    let cabinets: Vec<Result<Map<str, u64>, str>> = []
+    let stored: Vec<CabFile> = []
+    let all: Vec<CabFolder> = []
+    for (_, name) in media {
+        let one = try msi_cabinet(d, m.ole, name, mut all, how)
+        match one {
+            .Ok(list) => {
+                let places: Map<str, u64> = Map.new()
+                for f in list {
+                    let _ = places.insert(f.name.clone(), stored.len())
+                    stored.push(CabFile { name: "", size: f.size, modified: f.modified, folder: f.folder, offset: f.offset })
+                }
+                cabinets.push(.Ok(places))
+            },
+            .Err(e) => cabinets.push(.Err(e.message.clone())),
+        }
+    }
+    x.folders = all
+    let taken: Set<str> = Set.new<str>()
+    for i in 0..files.rows.len() {
+        let sequence = files.number(i, "Sequence")
+        let k: u64 = 0
+        while k < media.len() && media[k].0 < sequence { k += 1 }
+        // The others lie next to the database, so they are not in it.
+        if k == media.len() || media[k].1.is_empty() || files.number(i, "Attributes") & 0x2000 != 0 { continue }
+        let dir = match try components.get(files.cell(i, "Component_")) { .Ok(id) => msi_folder(folders, id), .Err(_) => "" }
+        let name = long_name(files.cell(i, "FileName"))
+        let path = joined(dir, name)
+        // Versions for different systems can go to the same place.
+        let n: u64 = 2
+        while !taken.insert(std.text.lower(path)) {
+            let dot = name.len()
+            for p in 0..name.len() { if name.byte(p) == '.' { dot = p } }
+            path = joined(dir, "${name[0..dot]} ($n)${name[dot..name.len()]}")
+            n += 1
+        }
+        let e = Entry { name: path, size: files.number(i, "FileSize"), packed: NONE }
+        match cabinets[k] {
+            .Ok(places) => match try places.get(files.cell(i, "File")) {
+                .Ok(p) => {
+                    e.size = stored[p].size
+                    e.stream = stored[p].folder
+                    e.offset = stored[p].offset
+                    e.modified = stored[p].modified
+                },
+                .Err(_) => { e.problem = "its content is missing" },
+            },
+            .Err(why) => { e.problem = why.clone() },
+        }
+        x.add(e)?
+    }
+}
+
+/// The files of the set that starts with cabinet `name`, which is in the database ("#name") or next to it.
+priv fn msi_cabinet(d: Disk, o: Ole, name: str, mut folders: Vec<CabFolder>, how: Names) -> Vec<CabFile> needs { Host, Watch, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let heads: Vec<CabHead> = []
+    let next = name.clone()
+    let seen: u64 = 0
+    while !next.is_empty() {
+        seen += 1
+        if seen > 1000 { fail bad("a set of cabinets has no end") }
+        let short = if next.starts_with("#") { next[1..next.len()].clone() } else { next }
+        let parts: Vec<(u64, u64)> = o.find(short) ?? []
+        if parts.is_empty() {
+            for i in 1..d.parts.len() { if std.text.lower(beside(d.parts[i].path, "")) != std.text.lower(d.parts[i].path) && std.text.lower(d.parts[i].path) == std.text.lower(beside(d.parts[i].path, short)) { parts = [(d.parts[i].at, d.parts[i].len)] } }
+        }
+        if parts.is_empty() { fail Failed { message: "the cabinet ${printable(short)} is missing" } }
+        let h = cab_head(d, parts)?
+        next = h.next.clone()
+        heads.push(h)
+    }
+    // Only the first cabinet of a set that starts before this one can tell more; what is here is enough.
+    cab_set(d, heads, mut folders, how)?
+}

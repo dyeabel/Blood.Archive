@@ -1,0 +1,255 @@
+/// The filters that 7z runs over programs and tables before it packs them. These undo them in place.
+namespace arc
+
+@derive(Copy, Eq, Show)
+pub enum Filter {
+    X86 { mask: u32, last: u32 }
+    Arm64
+    Delta { distance: u64 }
+    Arm
+    Thumb
+    PowerPc
+    Sparc
+    Ia64
+    RiscV
+    /// Turns the bytes of numbers with 2 or 4 bytes around.
+    Swap { size: u64 }
+}
+
+/// Undoes the filter in `b`, which starts at offset `at` of the data. Returns how many bytes are final;
+/// the rest has to come again with what follows.
+pub fn Filter.undo(mut f: Filter, mut b: [u8], at: u64, mut past: Vec<u8>) -> u64 {
+    match f {
+        .X86 { mask, last } => {
+            let (n, m, l) = x86(mut b, at.to_u32(), mask, last)
+            f = .X86 { mask: m, last: l }
+            n
+        },
+        .Arm64 => arm64(mut b, at),
+        .Delta { distance } => delta(mut b, at, distance, mut past),
+        .Arm => arm(mut b, at),
+        .Thumb => thumb(mut b, at),
+        .PowerPc => power_pc(mut b, at),
+        .Sparc => sparc(mut b, at),
+        .Ia64 => ia64(mut b, at),
+        .RiscV => risc_v(mut b, at),
+        .Swap { size } => {
+            let n = b.len() / size * size
+            for i in 0..n { if i % size < size / 2 {
+                let k = i - i % size + size - 1 - i % size
+                let v = b[i]
+                b[i] = b[k]
+                b[k] = v
+            } }
+            n
+        },
+    }
+}
+
+/// `past` is a ring of the last `distance` bytes.
+@overflow(wrap)
+priv fn delta(mut b: [u8], at: u64, distance: u64, mut past: Vec<u8>) -> u64 {
+    let k = at % distance
+    for i in 0..b.len() {
+        let v = b[i] + past[k]
+        b[i] = v
+        past[k] = v
+        k += 1
+        if k == distance { k = 0 }
+    }
+    b.len()
+}
+
+@overflow(wrap)
+priv fn arm64(mut b: [u8], at: u64) -> u64 {
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        let v = std.bytes.load_u32_le(b, i)
+        let here = (at + i).to_u32()
+        if v >> 26 == 0x25 {
+            std.bytes.store_u32_le_slice(mut b, i, 0x9400_0000 | ((v - (here >> 2)) & 0x03ff_ffff))
+        } else if v & 0x9f00_0000 == 0x9000_0000 {
+            let page = ((v >> 29) & 3) | ((v >> 3) & 0x001f_fffc)
+            if (page + 0x0002_0000) & 0x001c_0000 == 0 {
+                let to = page - (here >> 12)
+                let w = v & 0x9000_001f
+                w |= (to & 3) << 29
+                w |= (to & 0x0003_fffc) << 3
+                w |= (0 - (to & 0x0002_0000)) & 0x00e0_0000
+                std.bytes.store_u32_le_slice(mut b, i, w)
+            }
+        }
+        i += 4
+    }
+    i
+}
+
+@inline
+priv fn plain_sign(b: u8) -> bool { b == 0 || b == 0xff }
+
+/// The targets of calls and jumps are stored as absolute addresses. `mask` remembers the opcodes among the last bytes.
+@overflow(wrap)
+priv fn x86(mut b: [u8], at: u32, mask_in: u32, last_in: u32) -> (u64, u32, u32) {
+    let mask = mask_in
+    let last = last_in
+    if b.len() < 5 { return (0, mask, last) }
+    let i: u64 = 0
+    if at - last > 5 { last = at - 5 }
+    while i + 5 <= b.len() {
+        if b[i] & 0xfe != 0xe8 { i += 1; continue }
+        let here = at + i.to_u32()
+        let gap = here - last
+        last = here
+        if gap > 5 {
+            mask = 0
+        } else {
+            for _ in 0..gap { mask = (mask & 0x77) << 1 }
+        }
+        let known = mask >> 1
+        if plain_sign(b[i + 4]) && known <= 4 && known != 3 {
+            let from = std.bytes.load_u32_le(b, i + 1)
+            let to: u32 = 0
+            while true {
+                to = from - (here + 5)
+                if mask == 0 { break }
+                let shift: u32 = if known == 0 { 0 } else if known == 1 { 8 } else if known == 2 { 16 } else { 24 }
+                if !plain_sign((to >> (24 - shift)).to_u8()) { break }
+                from = to ^ (if shift == 0 { 0xffff_ffffu32 } else { (1u32 << (32 - shift)) - 1 })
+            }
+            let top: u32 = if (to >> 24) & 1 == 1 { 0xff00_0000 } else { 0 }
+            std.bytes.store_u32_le_slice(mut b, i + 1, top | (to & 0x00ff_ffff))
+            i += 5
+            mask = 0
+        } else {
+            i += 1
+            mask |= 1
+            if plain_sign(b[i + 3]) { mask |= 0x10 }
+        }
+    }
+    (i, mask, last)
+}
+
+// The other processors. All of them store where a call leads as a distance; the packer made addresses of it.
+
+@overflow(wrap)
+priv fn arm(mut b: [u8], at: u64) -> u64 {
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        if b[i + 3] == 0xeb {
+            let v = std.bytes.load_u32_le(b, i)
+            put32(mut b, i, 0xeb00_0000 | ((v - ((at + i).to_u32() >> 2) - 2) & 0x00ff_ffff))
+        }
+        i += 4
+    }
+    i
+}
+
+@overflow(wrap)
+priv fn thumb(mut b: [u8], at: u64) -> u64 {
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        if b[i + 1] & 0xf8 == 0xf0 && b[i + 3] & 0xf8 == 0xf8 {
+            let v = (b[i + 1].to_u32() & 7) << 19 | b[i].to_u32() << 11 | (b[i + 3].to_u32() & 7) << 8 | b[i + 2].to_u32()
+            v -= ((at + i).to_u32() + 4) >> 1
+            b[i + 1] = (0xf0 | ((v >> 19) & 7)).to_u8()
+            b[i] = (v >> 11).to_u8()
+            b[i + 3] = (0xf8 | ((v >> 8) & 7)).to_u8()
+            b[i + 2] = v.to_u8()
+            i += 2
+        }
+        i += 2
+    }
+    i
+}
+
+priv fn load_be(b: [u8], i: u64) -> u32 { b[i].to_u32() << 24 | b[i + 1].to_u32() << 16 | b[i + 2].to_u32() << 8 | b[i + 3].to_u32() }
+
+priv fn store_be(mut b: [u8], i: u64, v: u32) { for k in 0..4 { b[i + k] = (v >> (24 - 8 * k.to_u32())).to_u8() } }
+
+@overflow(wrap)
+priv fn power_pc(mut b: [u8], at: u64) -> u64 {
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        let v = load_be(b, i)
+        if v & 0xfc00_0003 == 0x4800_0001 { store_be(mut b, i, 0x4800_0001 | ((v - (at + i).to_u32()) & 0x03ff_fffc)) }
+        i += 4
+    }
+    i
+}
+
+@overflow(wrap)
+priv fn sparc(mut b: [u8], at: u64) -> u64 {
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        let v = load_be(b, i)
+        if v >> 22 == 0x100 || v >> 22 == 0x1ff {
+            let to = ((v << 2) - (at + i).to_u32()) >> 2
+            store_be(mut b, i, (((0 - ((to >> 22) & 1)) << 22) & 0x3fff_ffff) | (to & 0x003f_ffff) | 0x4000_0000)
+        }
+        i += 4
+    }
+    i
+}
+
+/// Three commands of 41 bits in 16 bytes; the first five bits say which of them can be jumps.
+priv const IA64_SLOTS: [u32; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4, 0, 0]
+
+@overflow(wrap)
+priv fn ia64(mut b: [u8], at: u64) -> u64 {
+    let i: u64 = 0
+    while i + 16 <= b.len() {
+        let slots = IA64_SLOTS[(b[i] & 31).to_u64()]
+        for k in 0u64..3 {
+            if (slots >> k.to_u32()) & 1 == 0 { continue }
+            let bit = 5 + 41 * k
+            let from = i + (bit >> 3)
+            let shift = bit & 7
+            let v: u64 = 0
+            for j in 0..6 { v |= b[from + j].to_u64() << (8 * j) }
+            let c = v >> shift
+            if (c >> 37) & 15 != 5 || (c >> 9) & 7 != 0 { continue }
+            let to = ((c >> 13) & 0xf_ffff) | ((c >> 36) & 1) << 20
+            to = ((to << 4) - (at + i)) >> 4
+            c = (c & ~(0x8f_ffffu64 << 13)) | (to & 0xf_ffff) << 13 | (to & 0x10_0000) << 16
+            v = (v & ((1u64 << shift) - 1)) | c << shift
+            for j in 0..6 { b[from + j] = (v >> (8 * j)).to_u8() }
+        }
+        i += 16
+    }
+    i
+}
+
+@overflow(wrap)
+priv fn risc_v(mut b: [u8], at: u64) -> u64 {
+    let i: u64 = 0
+    while i + 8 <= b.len() {
+        let here = (at + i).to_u32()
+        let first = b[i]
+        if first == 0xef && b[i + 1] & 0x0d == 0 {
+            let b1 = b[i + 1].to_u32()
+            let to = ((b1 & 0xf0) << 13 | b[i + 2].to_u32() << 9 | b[i + 3].to_u32() << 1) - here
+            b[i + 1] = ((b1 & 0x0f) | ((to >> 8) & 0xf0)).to_u8()
+            b[i + 2] = (((to >> 16) & 0x0f) | ((to >> 7) & 0x10) | ((to << 4) & 0xe0)).to_u8()
+            b[i + 3] = (((to >> 4) & 0x7f) | ((to >> 13) & 0x80)).to_u8()
+            i += 4
+            continue
+        }
+        if first & 0x7f != 0x17 { i += 2; continue }
+        let v = std.bytes.load_u32_le(b, i)
+        if v & 0xe80 != 0 {
+            // Not changed, but written so that nobody takes it for a changed one.
+            let w = std.bytes.load_u32_le(b, i + 4)
+            if ((v << 8) ^ (w - 3)) & 0xf_8003 != 0 { i += 6; continue }
+            put32(mut b, i, 0x117 | (w << 12))
+            put32(mut b, i + 4, (v & 0xffff_f000) + (w >> 20))
+        } else {
+            let base = v >> 27
+            if (v - 0x3117) << 18 >= base & 0x1d { i += 4; continue }
+            let to = load_be(b, i + 4) - here
+            put32(mut b, i, 0x17 | (base << 7) | ((to + 0x800) & 0xffff_f000))
+            put32(mut b, i + 4, (v >> 12) | (to << 20))
+        }
+        i += 8
+    }
+    i
+}

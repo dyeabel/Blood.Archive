@@ -1,0 +1,105 @@
+/// What Windows offers and the standard library does not.
+namespace arc
+
+pub shareable service Host {
+    fn decode(page: u32, raw: [u8]) -> str;
+    /// Whether this computer is set up for Central Europe.
+    fn central() -> bool;
+    /// A hidden stream beside the content of a file, such as the mark that it was downloaded; empty without one.
+    fn stream(path: str, name: str) -> Vec<u8>;
+    fn set_stream(path: str, name: str, data: Vec<u8>);
+}
+
+pub shareable extern service Kernel {
+    fn to_wide(page: u32, flags: u32, @ptr from: [u8], len: i32, to: u64, room: i32) -> i32 = "MultiByteToWideChar"
+    fn into_wide(page: u32, flags: u32, @ptr from: [u8], len: i32, @ptr mut to: [u16], room: i32) -> i32 = "MultiByteToWideChar"
+    fn oem_page() -> u32 = "GetOEMCP"
+    fn language() -> u16 = "GetUserDefaultLangID"
+    fn full_path(@ptr path: [u16], room: u32, @ptr mut to: [u16], file: u64) -> u32 = "GetFullPathNameW"
+    fn open_file(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> i64 = "CreateFileW"
+    fn read_file(file: i64, @ptr mut to: [u8], len: u32, mut done: u32, overlapped: u64) -> i32 = "ReadFile"
+    fn write_file(file: i64, @ptr from: [u8], len: u32, mut done: u32, overlapped: u64) -> i32 = "WriteFile"
+    fn close(file: i64) -> i32 = "CloseHandle"
+}
+
+pub layer Host.Windows: Host needs { Kernel } {
+    fn decode(page: u32, raw: [u8]) -> str {
+        if raw.is_empty() { return "" }
+        let n = Kernel.to_wide(page, 0, raw, raw.len().to_i32(), 0, 0)
+        if n <= 0 { return std.text.from_utf8_lossy(raw) }
+        let wide: Vec<u16> = Vec.filled(n.to_u64(), 0u16)
+        let _ = Kernel.into_wide(page, 0, raw, raw.len().to_i32(), mut wide.view_of_mut(), n)
+        from_utf16(wide)
+    }
+    fn central() -> bool {
+        // Hungarian, Czech, Polish, Romanian, Croatian and Serbian, Slovak, Slovenian.
+        let l = Kernel.language() & 0x3ff
+        Kernel.oem_page() == 852 || l is 0x0e | 0x05 | 0x15 | 0x18 | 0x1a | 0x1b | 0x24
+    }
+    fn stream(path: str, name: str) -> Vec<u8> {
+        let f = Kernel.open_file(long_path("$path:$name"), 0x8000_0000, 7, 0, 3, 0, 0)
+        if f == -1 { return [] }
+        let b: Vec<u8> = Vec.filled(65_536, 0u8)
+        let done: u32 = 0
+        let ok = Kernel.read_file(f, mut b.view_of_mut(), 65_536, mut done, 0)
+        let _ = Kernel.close(f)
+        if ok == 0 { return [] }
+        b.truncate(done.to_u64())
+        b
+    }
+    fn set_stream(path: str, name: str, data: Vec<u8>) {
+        let f = Kernel.open_file(long_path("$path:$name"), 0x4000_0000, 7, 0, 2, 0, 0)
+        if f == -1 { return }
+        let done: u32 = 0
+        let _ = Kernel.write_file(f, data, data.len().to_u32(), mut done, 0)
+        let _ = Kernel.close(f)
+    }
+}
+
+/// `text` for Windows, with the zero at the end.
+pub fn wide(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in text.chars() {
+        let v: u32 = c
+        if v >= 0x10000 {
+            out.push((0xd800 + ((v - 0x10000) >> 10)).to_u16())
+            out.push((0xdc00 + ((v - 0x10000) & 0x3ff)).to_u16())
+        } else {
+            out.push(v.to_u16())
+        }
+    }
+    out.push(0)
+    out
+}
+
+/// The whole path in the form that may be longer than 260 characters.
+priv fn long_path(path: str) -> Vec<u16> needs { Kernel } {
+    let from = wide(path)
+    let to: Vec<u16> = Vec.filled(32_768, 0u16)
+    let n = Kernel.full_path(from, 32_768, mut to.view_of_mut(), 0).to_u64()
+    if n == 0 || n >= 32_768 { return from }
+    to.truncate(n)
+    let full = from_utf16(to)
+    if full.starts_with("\\\\?\\") { return wide(full) }
+    if full.starts_with("\\\\") { return wide("\\\\?\\UNC\\${full[2..full.len()]}") }
+    wide("\\\\?\\$full")
+}
+
+pub fn from_utf16(w: Vec<u16>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < w.len() {
+        let u = w[i].to_u32()
+        i += 1
+        if u >= 0xd800 && u < 0xdc00 && i < w.len() {
+            let low = w[i].to_u32()
+            if low >= 0xdc00 && low < 0xe000 {
+                u = 0x10000 + ((u - 0xd800) << 10) + (low - 0xdc00)
+                i += 1
+            }
+        }
+        if u >= 0xd800 && u < 0xe000 { u = 0xfffd }
+        let _ = out.push_scalar(u)
+    }
+    out.to_str() ?? "?"
+}

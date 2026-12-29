@@ -1,0 +1,174 @@
+/// Updates come only from the user's own releases. They are checked, wait beside the program, and are put in place after it has ended.
+namespace arcwin
+
+pub const VERSION: str = "0.7.0"
+pub const EXE: str = "blood-archive-desktop.exe"
+priv const CLI: str = "blood-archive.exe"
+priv const FEED: str = "blood-archive.json"
+priv const FILES: [str; 4] = ["blood-archive-desktop.exe", "blood-archive.exe", "README.md", "LICENSE"]
+
+/// `1.2.3`; anything else is not a version.
+pub fn version_of(text: str) -> Option<(u64, u64, u64)> {
+    let parts = (if text.starts_with("v") { text[1..text.len()].clone() } else { text.clone() }).split(".")
+    if parts.len() != 3 { return .None }
+    let n: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() || p.len() > 6 { return .None }
+        let v: u64 = 0
+        for i in 0..p.len() {
+            if p.byte(i) < '0' || p.byte(i) > '9' { return .None }
+            v = v * 10 + (p.byte(i) - '0').to_u64()
+        }
+        n.push(v)
+    }
+    .Some((n[0], n[1], n[2]))
+}
+
+pub struct Package { pub version: str, pub url: str, pub sha: str, pub size: u64 }
+
+/// The newer version that the feed tells about, if there is one.
+pub fn read_feed(text: str) -> Option<Package> fails { arc.Failed } {
+    let bad = arc.Failed { message: "the answer about updates is not right" }
+    let v = std.json.Value.parse(text) catch { _ => fail bad.clone() }
+    let p = Package { version: words_of(v, "version", ""), url: words_of(v, "url", ""), sha: std.text.ascii_lower_str(words_of(v, "sha256hash", "")), size: number(v, "size") }
+    let .Some(new) = version_of(p.version) else { fail bad.clone() }
+    let .Some(old) = version_of(VERSION) else { fail bad.clone() }
+    if !(new > old) { return .None }
+    if !p.url.starts_with("$PROJECT/releases/download/") || p.url.contains("..") { fail arc.Failed { message: "the update would come from somewhere else" } }
+    if p.sha.len() != 64 || p.size == 0 || p.size > 1_073_741_824 { fail bad }
+    .Some(p)
+}
+
+/// Windows has curl since Windows 10. The full path keeps another curl.exe out, and `-q` the settings of the user, which could turn off the checks of certificates.
+priv fn curl(program: str, arguments: Vec<str>) -> std.sys.Output needs { arc.Watch, std.sys.Process } fails { arc.Failed } {
+    let c = std.sys.command(program)
+    for a in ["-q", "-sSL", "--proto", "=https", "--proto-redir", "=https", "-A", "Blood.Archive/$VERSION"] { std.sys.arg(mut c, a) }
+    for a in arguments { std.sys.arg(mut c, a) }
+    run_watched(c)?
+}
+
+priv fn look(program: str) -> Option<Package> needs { arc.Watch, std.sys.Process } fails { arc.Failed } {
+    let r = curl(program, ["--max-time", "30", "--max-filesize", "65536", "-w", "\n%{http_code}", "$PROJECT/releases/latest/download/$FEED"])?
+    if !(r.status is .Code { code: 0 }) { fail arc.Failed { message: "GitHub cannot be reached: ${r.stderr.trim()}" } }
+    let lines = r.stdout.trim().split("\n")
+    let code = lines[lines.len() - 1].trim()
+    // There is no release with a feed yet.
+    if code == "404" { return .None }
+    if code != "200" { fail arc.Failed { message: "GitHub answered with $code" } }
+    read_feed(r.stdout[0..r.stdout.trim().len() - code.len()].trim())?
+}
+
+/// Looks for an update, and loads it when the program has a folder of its own. Only one window at a time may do that, so it keeps
+/// the lock until it closes; nothing else comes through `tasks` to a window that has its update.
+pub fn update_lane(folder: str, asked: bool, program: str, tasks: std.sync.Channel<Task>, answers: std.sync.Channel<Answer>) needs { Desk, arc.Host, arc.Watch, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    if asked { tell(answers, .Update { news: .Checking }) }
+    if folder.is_empty() { let _ = find_update(folder, asked, program, answers); return }
+    if (std.sys.Fs.try_lock_path(joined(folder, LOCK)) catch { _ => .None }) is .Some(guard) {
+        if find_update(folder, asked, program, answers) { while (try tasks.recv()) is .Ok(_) { } }
+        std.sys.Fs.Lock.release(move guard)
+    } else {
+        tell(answers, .Update { news: if asked { .Failed { why: "Another window prepares the update already" } } else { .None } })
+    }
+}
+
+/// `true` when the update waits for the restart.
+priv fn find_update(folder: str, asked: bool, program: str, answers: std.sync.Channel<Answer>) -> bool needs { Desk, arc.Host, arc.Watch, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let news: News = try {
+        match look(program)? {
+            .None => .Latest,
+            .Some(p) => {
+                if folder.is_empty() { .Page { version: p.version.clone() } } else {
+                    tell(answers, .Update { news: .Loading { version: p.version.clone() } })
+                    stage(folder, p, program)?
+                    .Ready { version: p.version.clone() }
+                }
+            },
+        }
+    } catch { e => .Failed { why: sentence(e.message) } }
+    let ready = news is .Ready { .. }
+    // What nobody asked for need not bother anybody when it fails.
+    tell(answers, .Update { news: if !asked && news is .Failed { .. } { .None } else { news } })
+    ready
+}
+
+priv fn stage(folder: str, p: Package, program: str) needs { arc.Host, arc.Watch, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { arc.Failed } {
+    let staging = joined(folder, "update.staging")
+    let zip = joined(staging, "package.zip")
+    let failed: Option<arc.Failed> = try {
+        if std.sys.Fs.exists(staging)? { std.sys.Fs.remove_tree(staging)? }
+        std.sys.Fs.make_dir_all(staging)?
+        let r = curl(program, ["-f", "--max-time", "1800", "--max-filesize", "${p.size}", "-o", zip.clone(), p.url.clone()])?
+        if !(r.status is .Code { code: 0 }) { fail arc.Failed { message: "the update could not be downloaded: ${r.stderr.trim()}" } }
+        if hex(std.crypto.sha256(std.sys.Fs.read(zip)?)) != p.sha { fail arc.Failed { message: "the downloaded update is damaged" } }
+        let new = joined(staging, "new")
+        let _ = arc.extract(zip, arc.ExtractOptions { dest: new.clone() })?
+        if !std.sys.Fs.exists(joined(new, EXE))? { fail arc.Failed { message: "the update has no $EXE" } }
+        .None
+    } catch { arc.Failed { message } => .Some(arc.Failed { message }), e => .Some(arc.Failed { message: "$e" }) }
+    if failed is .Some(e) { let _ = try std.sys.Fs.remove_tree(staging); fail e.clone() }
+}
+
+priv const LOCK: str = "data\\update.lock"
+
+/// The folder of the program when it belongs to it alone, which a folder `data` shows.
+pub fn update_folder() -> str needs { Desk, std.sys.Fs } {
+    let own = Desk.own_path()
+    let folder = above(own)
+    if leaf(own) == EXE && (try std.sys.Fs.exists(joined(folder, "data"))) is .Ok(true) { folder } else { "" }
+}
+
+/// Removes what the last update left behind.
+pub fn clean_up(folder: str) needs { std.sys.Fs } {
+    if folder.is_empty() { return }
+    let held = std.sys.Fs.try_lock_path(joined(folder, LOCK)) catch { _ => .None }
+    // Another window has an update there.
+    let .Some(guard) = held else { return }
+    defer std.sys.Fs.Lock.release(move guard)
+    for name in ["update.staging", "update.old"] {
+        let path = joined(folder, name)
+        if (try std.sys.Fs.exists(path)) is .Ok(true) { let _ = try std.sys.Fs.remove_tree(path) }
+    }
+}
+
+/// The job of the new program, which runs from `update.staging\new`: it waits until the old one lets go, changes the files and starts the program.
+pub fn apply_update() needs { Desk, std.sys.Fs, std.sys.Clock } {
+    let new = above(Desk.own_path())
+    let staging = above(new)
+    if leaf(staging) != "update.staging" { return }
+    let folder = above(staging)
+    let failed: Option<str> = .Some("")
+    // A program or a virus scanner may hold a file for a moment.
+    for _ in 0..60 {
+        failed = swap(new, folder)
+        if failed is .None { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+    }
+    let text = if failed is .Some(why) { "the update failed, the version before it was kept: $why" } else { "updated to $VERSION" }
+    let _ = try std.sys.Fs.write_atomic(joined(joined(folder, "data"), "update.log"), std.bytes.of_str("$text\r\n"))
+    let _ = Desk.run(joined(folder, EXE), "")
+}
+
+/// Puts the new files in and keeps those before them in `update.old`. When something fails, everything goes back.
+pub fn swap(new: str, folder: str) -> Option<str> needs { std.sys.Fs } {
+    let old = joined(folder, "update.old")
+    let moved: Vec<(str, bool)> = []
+    let failed: Option<str> = try {
+        if std.sys.Fs.exists(old)? { std.sys.Fs.remove_tree(old)? }
+        std.sys.Fs.make_dir_all(old)?
+        for name in FILES {
+            if !std.sys.Fs.exists(joined(new, name))? { continue }
+            let was = std.sys.Fs.exists(joined(folder, name))?
+            if was { std.sys.Fs.rename(joined(folder, name), joined(old, name))? }
+            moved.push((name.clone(), was))
+            let _ = std.sys.Fs.copy_file(joined(new, name), joined(folder, name))?
+        }
+        .None
+    } catch { e => .Some("$e") }
+    if failed is .Some(_) {
+        for (name, was) in moved {
+            let _ = try std.sys.Fs.remove(joined(folder, name))
+            if was { let _ = try std.sys.Fs.rename(joined(old, name), joined(folder, name)) }
+        }
+    }
+    failed
+}

@@ -1,0 +1,285 @@
+/// The command line of the archive program.
+namespace arccli
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum FormatName {
+    Zip
+    @cli.Value(name: "7z") SevenZip
+    Tar
+    @cli.Value(alias: "tgz") TarGz
+    @cli.Value(alias: "tzst") TarZst
+    @cli.Value(alias: "txz") TarXz
+    @cli.Value(name: "tar-bz2", alias: "tbz2") TarBz2
+    Gz
+    Zst
+    Xz
+    @cli.Value(name: "bz2") Bz2
+}
+
+priv fn FormatName.format(f: FormatName) -> arc.Format {
+    match f {
+        .Zip => .Zip, .SevenZip => .SevenZip, .Tar => .Tar, .TarGz => .TarGz, .TarZst => .TarZst, .TarXz => .TarXz, .TarBz2 => .TarBz2,
+        .Gz => .Gz, .Zst => .Zst, .Xz => .Xz, .Bz2 => .Bz2,
+    }
+}
+
+@derive(Copy, Eq, Show, cli.Value)
+pub enum LevelName { Store, Fast, Normal, Maximum }
+
+priv fn LevelName.level(l: LevelName) -> arc.Level { match l { .Store => .Store, .Fast => .Fast, .Normal => .Normal, .Maximum => .Maximum } }
+
+@derive(cli.Command)
+@cli.Command(name: "blood-archive", version: "0.7.0", after_help: "Made by dyeabel, written in Blood after RS.Archive (https://github.com/dyeabel/RS.Archive)")
+pub enum Command {
+    @cli.Command(help: "Show what an archive contains")
+    List {
+        @cli.Command(positional: true, help: "The archive")
+        archive: str,
+        @cli.Command(short: "p", help: "The password of an encrypted archive")
+        password: Option<str>,
+        @cli.Command(help: "Character set of the names in an old ZIP archive, such as 852, 1250 or shift-jis", default: "auto")
+        names: str,
+        @cli.Command(help: "Write JSON")
+        json: bool,
+    }
+    @cli.Command(help: "Create an archive (.zip, .7z, .tar, .tar.gz/.zst/.xz/.bz2, or one file as .gz, .zst, .xz, .bz2)")
+    Create {
+        @cli.Command(positional: true, help: "The new archive")
+        archive: str,
+        @cli.Command(positional: true, help: "Files and folders to pack")
+        inputs: Vec<str>,
+        @cli.Command(short: "f", help: "The format, when the name does not tell it")
+        format: Option<FormatName>,
+        @cli.Command(short: "l", help: "How hard to compress", default: "normal")
+        level: LevelName,
+        @cli.Command(short: "p", help: "Encrypt with this password (.zip and .7z)")
+        password: Option<str>,
+        @cli.Command(short: "j", help: "How many threads to use (0 = all)", default: "0")
+        threads: u64,
+        @cli.Command(help: "Dictionary of 7z, XZ and Zstandard, such as 64M; larger packs better and needs more memory")
+        dictionary: Option<str>,
+        @cli.Command(help: "Pack each file on its own; larger, but one file is quicker to get out (only .7z)")
+        no_solid: bool,
+        @cli.Command(hidden: true, help: "The default")
+        solid: bool,
+        @cli.Command(help: "Replace an archive that exists")
+        overwrite: bool,
+        @cli.Command(help: "Split a larger archive into parts of this size, such as 25M or 4G (name.001, name.002, ...)")
+        volume_size: Option<str>,
+        @cli.Command(help: "Read the finished archive back and check it against the files")
+        verify: bool,
+    }
+    @cli.Command(help: "Add files or folders to an existing .zip, .7z or .tar archive, also a compressed .tar")
+    Add {
+        @cli.Command(positional: true, help: "The archive")
+        archive: str,
+        @cli.Command(positional: true, help: "Files and folders to add")
+        inputs: Vec<str>,
+        @cli.Command(help: "Folder inside the archive to add them to", default: "")
+        folder: str,
+        @cli.Command(short: "l", help: "How hard to compress", default: "normal")
+        level: LevelName,
+        @cli.Command(short: "p", help: "The password of an encrypted archive")
+        password: Option<str>,
+        @cli.Command(help: "Replace entries that exist")
+        overwrite: bool,
+    }
+    @cli.Command(help: "Bring an archive up to date: add new files, and replace those that have changed")
+    Update {
+        @cli.Command(positional: true, help: "The archive")
+        archive: str,
+        @cli.Command(positional: true, help: "Files and folders to look at")
+        inputs: Vec<str>,
+        @cli.Command(help: "Folder inside the archive where they are", default: "")
+        folder: str,
+        @cli.Command(short: "l", help: "How hard to compress", default: "normal")
+        level: LevelName,
+        @cli.Command(short: "p", help: "The password of an encrypted archive")
+        password: Option<str>,
+        @cli.Command(help: "Also delete entries that are no longer in the given folders", conflicts: "freshen")
+        sync: bool,
+        @cli.Command(help: "Only replace what has changed, and add nothing new")
+        freshen: bool,
+    }
+    @cli.Command(help: "Delete entries from an archive, folders with everything in them")
+    Delete {
+        @cli.Command(positional: true, help: "The archive")
+        archive: str,
+        @cli.Command(positional: true, help: "The entries")
+        entries: Vec<str>,
+        @cli.Command(short: "p", help: "The password of an encrypted archive")
+        password: Option<str>,
+    }
+    @cli.Command(help: "Rename or move a file or folder inside an archive")
+    Rename {
+        @cli.Command(positional: true, help: "The archive")
+        archive: str,
+        @cli.Command(positional: true, help: "The entry")
+        from: str,
+        @cli.Command(positional: true, help: "Its new path")
+        to: str,
+        @cli.Command(short: "p", help: "The password of an encrypted archive")
+        password: Option<str>,
+    }
+    @cli.Command(help: "Extract an archive")
+    Extract {
+        @cli.Command(positional: true, help: "The archive")
+        archive: str,
+        @cli.Command(help: "Extract directly beside the archive", conflicts: "to_folder output")
+        here: bool,
+        @cli.Command(help: "Extract into a folder named after the archive (the default)", conflicts: "output")
+        to_folder: bool,
+        @cli.Command(short: "o", help: "The folder to extract into")
+        output: Option<str>,
+        @cli.Command(help: "Extract only this entry; can be given more than once")
+        entry: Vec<str>,
+        @cli.Command(short: "p", help: "The password of an encrypted archive")
+        password: Option<str>,
+        @cli.Command(help: "Replace files that exist", conflicts: "skip_existing keep_both")
+        overwrite: bool,
+        @cli.Command(help: "Leave files that exist alone and extract the others", conflicts: "keep_both")
+        skip_existing: bool,
+        @cli.Command(help: "Extract under a new name, such as \"name (2).txt\", where a file exists")
+        keep_both: bool,
+        @cli.Command(short: "j", hidden: true, help: "Accepted for scripts; all threads are used", default: "0")
+        threads: u64,
+        @cli.Command(help: "The most megabytes to extract (0 = no limit; default: 4096, or a thousand times the archive)")
+        max_size: Option<u64>,
+        @cli.Command(help: "Character set of the names in an old ZIP archive, such as 852, 1250 or shift-jis", default: "auto")
+        names: str,
+    }
+    @cli.Command(help: "Check an archive and its checksums")
+    Test {
+        @cli.Command(positional: true, help: "The archive")
+        archive: str,
+        @cli.Command(short: "p", help: "The password of an encrypted archive")
+        password: Option<str>,
+    }
+    @cli.Command(help: "Show a text or the kind of an image inside an archive")
+    Preview {
+        @cli.Command(positional: true, help: "The archive")
+        archive: str,
+        @cli.Command(positional: true, help: "The entry")
+        entry: str,
+        @cli.Command(short: "p", help: "The password of an encrypted archive")
+        password: Option<str>,
+        @cli.Command(help: "Write JSON")
+        json: bool,
+    }
+}
+
+/// 0: everything done; 1: it failed or something was skipped; 2: wrong usage.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks, arc.Kernel, arc.Host.Windows } { try {
+        let c = cli.parse<Command>(std.os.args())?
+        // Reading a list cannot be cancelled, so there Ctrl+C keeps ending the program at once.
+        if c is .List { .. } | .Preview { .. } { provide { arc.Watch.Nobody } { run(c)? } } else { watched(c)? }
+    } catch {
+        arc.Failed { message } => { std.sys.Stdio.eprintln("error: $message"); 1 },
+        u => cli.report(u),
+    } }
+}
+
+/// Runs the command while another thread shows how far it is and waits for Ctrl+C.
+priv fn watched(c: Command) -> u8 needs { arc.Host, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { arc.Failed } {
+    let counter = std.sync.Shared.new(arc.Counter.new())
+    defer std.sync.Shared.release(move counter)
+    let over = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move over)
+    let show = std.sys.Stdio.is_tty(2)
+    let result = scope {
+        let look = fork { observe(counter, over, show) }
+        let r = try { provide { arc.Watch.Count(counter) } { run(c)? } }
+        over.with({ x => x.store(true, .Release) })
+        std.tasks.Task.join_ok(move look)
+        r
+    }
+    match result { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn since(start: u64) -> std.time.Duration needs { std.sys.Clock } { std.time.Duration { ns: (std.sys.Clock.now() - start).to_i64() } }
+
+priv fn observe(counter: std.sync.Shared<arc.Counter>, over: std.sync.Shared<std.sync.Atomic<bool>>, show: bool) needs { std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let keys: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([.Int, .Quit])?) } catch { _ => .None }
+    let start = std.sys.Clock.now()
+    let shown = false
+    let rounds: u64 = 0
+    while !over.with({ x => x.load(.Acquire) }) {
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        if keys is .Some(w) {
+            if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(_)) { counter.with({ x => x.stop.store(true, .Relaxed) }) }
+        }
+        rounds += 1
+        if show && rounds % 10 == 0 {
+            let done = counter.with({ x => x.done.load(.Relaxed) })
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r${arc.human(done)}, ${arc.speed(done, since(start))}        "))
+            shown = true
+        }
+    }
+    if shown { let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r                                        \r")) }
+    match move keys { .Some(w) => { let _ = try std.sys.SignalWatcher.close(move w) }, .None => () }
+}
+
+priv fn open_options(password: Option<str>, names: str) -> arc.OpenOptions fails { arc.Failed } {
+    let .Some(n) = arc.Names.parse(names) else { fail arc.Failed { message: "unknown character set ${arc.printable(names)}; use for example 437, 852, 866, 1250, 1252, shift-jis or utf-8" } }
+    arc.OpenOptions { password: password.clone(), names: n }
+}
+
+priv fn run(c: Command) -> u8 needs { arc.Host, arc.Watch, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { arc.Failed } {
+    let start = std.sys.Clock.now()
+    match c {
+        .List { archive, password, names, json } => { arc.list(archive, open_options(password, names)?, json)?; 0 },
+        .Create { archive, inputs, format, level, password, threads, dictionary, no_solid, solid: _, overwrite, volume_size, verify } => {
+            if inputs.is_empty() { fail arc.Failed { message: "nothing to pack" } }
+            let pack = arc.PackOptions {
+                level: level.level(),
+                password: password.clone(),
+                threads,
+                dictionary: match dictionary { .Some(d) => .Some(arc.size_of(d)?), .None => .None },
+                solid: !no_solid,
+            }
+            let part: Option<u64> = match volume_size { .Some(v) => .Some(arc.size_of(v)?), .None => .None }
+            if part is .Some(n) && n < 1024 { fail arc.Failed { message: "a part must have at least 1K" } }
+            let r = arc.create(archive, inputs, arc.CreateOptions { overwrite, format: match format { .Some(f) => .Some(f.format()), .None => .None }, pack, part_size: part, verify })?
+            finish(r, "Created", archive, since(start))
+        },
+        .Add { archive, inputs, folder, level, password, overwrite } => {
+            if inputs.is_empty() { fail arc.Failed { message: "nothing to add" } }
+            let e = arc.Edit.Add { inputs: inputs.clone(), folder: folder.clone(), mode: if overwrite { .Replace } else { .Fail } }
+            finish(arc.edit(archive, e, arc.OpenOptions { password: password.clone() }, arc.PackOptions { level: level.level() })?, "Added to", archive, since(start))
+        },
+        .Update { archive, inputs, folder, level, password, sync, freshen } => {
+            if inputs.is_empty() { fail arc.Failed { message: "nothing to add" } }
+            let e = arc.Edit.Add { inputs: inputs.clone(), folder: folder.clone(), mode: if sync { .Sync } else if freshen { .Freshen } else { .Update } }
+            finish(arc.edit(archive, e, arc.OpenOptions { password: password.clone() }, arc.PackOptions { level: level.level() })?, "Updated", archive, since(start))
+        },
+        .Delete { archive, entries, password } => {
+            if entries.is_empty() { fail arc.Failed { message: "nothing to delete" } }
+            finish(arc.edit(archive, .Delete { names: entries.clone() }, arc.OpenOptions { password: password.clone() }, arc.PackOptions {})?, "Deleted from", archive, since(start))
+        },
+        .Rename { archive, from, to, password } => {
+            finish(arc.edit(archive, .Rename { from: from.clone(), to: to.clone() }, arc.OpenOptions { password: password.clone() }, arc.PackOptions {})?, "Renamed in", archive, since(start))
+        },
+        .Extract { archive, here, to_folder: _, output, entry, password, overwrite, skip_existing, keep_both, threads: _, max_size, names } => {
+            let limit: Option<u64> = match max_size {
+                .Some(mb) => .Some(if mb == 0 { std.u64.MAX } else { std.num.min(mb, 1_000_000_000_000) * 1_048_576 }),
+                .None => .None,
+            }
+            let dest = match output { .Some(o) => o.clone(), .None => if here { arc.beside(archive, "") } else { arc.beside(archive, arc.folder_name(archive)) } }
+            let existing: arc.Existing = if overwrite { .Replace } else if skip_existing { .Skip } else if keep_both { .KeepBoth } else { .Fail }
+            let r = arc.extract(archive, arc.ExtractOptions { dest: dest.clone(), existing, only: entry.clone(), limit, open: open_options(password, names)? })?
+            finish(r, "Extracted to", dest, since(start))
+        },
+        .Test { archive, password } => finish(arc.test_archive(archive, arc.OpenOptions { password: password.clone() })?, "Verified", archive, since(start)),
+        .Preview { archive, entry, password, json } => { arc.show_preview(archive, entry, arc.OpenOptions { password: password.clone() }, json)?; 0 },
+    }
+}
+
+priv fn finish(r: arc.Report, done: str, where: str, time: std.time.Duration) -> u8 needs { std.sys.Stdio } {
+    for n in r.notes { std.sys.Stdio.eprintln(n) }
+    if r.skipped > r.notes.len() { std.sys.Stdio.eprintln("and ${r.skipped - r.notes.len()} more") }
+    let left = if r.left > 0 { ", left ${r.left} that existed" } else { "" }
+    let skipped = if r.skipped > 0 { ", skipped ${r.skipped}" } else { "" }
+    arc.say("$done ${arc.printable(where)}: ${r.files} files (${arc.human(r.bytes)})$left$skipped in ${arc.millis(time)} ms, ${arc.speed(r.bytes, time)}")
+    if r.skipped == 0 { 0 } else { 1 }
+}

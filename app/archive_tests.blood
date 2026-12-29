@@ -1,0 +1,46 @@
+namespace arc
+
+test "every format gives back what was packed" {
+    provide { Watch.Nobody, Kernel, Host.Windows, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/in/sub")?
+        std.sys.write_text("/in/a.txt", "hello")?
+        std.sys.write_text("/in/sub/b.txt", "world")?
+        for archive in ["/x.zip", "/x.7z", "/x.tar", "/x.tgz", "/x.tar.bz2", "/x.txz", "/x.tar.zst"] {
+            assert create(archive, ["/in"], CreateOptions {})?.files == 2
+            let r = extract(archive, ExtractOptions { dest: "/out", existing: .Replace })?
+            assert r.files == 2 && r.bytes == 10 && r.skipped == 0
+            assert std.sys.Fs.read_text("/out/in/a.txt")? == "hello"
+            assert std.sys.Fs.read_text("/out/in/sub/b.txt")? == "world"
+        }
+    }
+}
+
+test "an existing archive is replaced only on request" {
+    provide { Watch.Nobody, Kernel, Host.Windows, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.sys.write_text("/a.txt", "hello")?
+        std.sys.write_text("/x.zip", "old")?
+        assert (try create("/x.zip", ["/a.txt"], CreateOptions {})) is .Err(_)
+        assert std.sys.Fs.read_text("/x.zip")? == "old"
+        assert create("/x.zip", ["/a.txt"], CreateOptions { overwrite: true })?.files == 1
+    }
+}
+
+test "a file is added only with the password of the archive" {
+    provide { Watch.Nobody, Kernel, Host.Windows, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.sys.write_text("/a.txt", "hello")?
+        std.sys.write_text("/b.txt", "world")?
+        for archive in ["/x.zip", "/x.7z"] {
+            assert create(archive, ["/a.txt"], CreateOptions { pack: PackOptions { password: .Some("right") } })?.files == 1
+            let add: Edit = .Add { inputs: ["/b.txt"], folder: "", mode: .Fail }
+            assert (try edit(archive, add, OpenOptions { password: .Some("other") }, PackOptions {})) is .Err(f) && f.message.ends_with("wrong password")
+            assert edit(archive, add, OpenOptions { password: .Some("right") }, PackOptions {})?.files == 1
+            assert test_archive(archive, OpenOptions { password: .Some("right") })?.files == 2
+            assert (try test_archive(archive, OpenOptions { password: .Some("other") })) is .Err(f) && f.message.ends_with("wrong password")
+        }
+    }
+}
+
+test "the size limit follows the size of the archive" {
+    assert default_limit(10) == 4_294_967_296
+    assert default_limit(10_000_000) == 10_000_000_000
+}

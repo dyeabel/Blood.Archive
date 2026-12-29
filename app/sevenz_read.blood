@@ -1,0 +1,399 @@
+/// The directory of a 7z: blocks of packed data ("folders" in the format) and the files inside them.
+namespace arc
+
+priv const MAX_HEADER: u64 = 1_073_741_824
+
+pub struct Coder { id: u64, inputs: u64, props: Vec<u8> }
+
+/// Files that were packed together. To reach the last one, everything before it has to be unpacked.
+pub struct Block {
+    coders: Vec<Coder>
+    /// (input, output) pairs of coders that are connected.
+    binds: Vec<(u64, u64)>
+    /// The inputs that read packed streams.
+    packed: Vec<u64>
+    /// The number of its first packed stream.
+    first: u64
+    /// The unpacked size of each coder.
+    sizes: Vec<u64>
+    crc: Option<u32>
+    /// The files: how many, and the size and the checksum of each.
+    files: Vec<(u64, Option<u32>)>
+}
+
+/// Reads the numbers of a header.
+priv struct Cursor { data: std.bytes.Bytes, at: u64 = 0 }
+
+priv fn bad_header() -> Failed { Failed { message: "the directory of the archive is damaged" } }
+
+priv fn Cursor.byte(mut c: Cursor) -> u64 fails { Failed } {
+    if c.at >= c.data.len() { fail bad_header() }
+    let v = c.data.byte(c.at).to_u64()
+    c.at += 1
+    v
+}
+
+/// The first byte tells how many more there are.
+priv fn Cursor.number(mut c: Cursor) -> u64 fails { Failed } {
+    let first = c.byte()?
+    let mask: u64 = 0x80
+    let v: u64 = 0
+    for i in 0..8 {
+        if first & mask == 0 { return v | ((first & (mask - 1)) << (8 * i)) }
+        v |= c.byte()? << (8 * i)
+        mask >>= 1
+    }
+    v
+}
+
+/// The number of things that each take at least one more byte of the header.
+priv fn Cursor.amount(mut c: Cursor) -> u64 fails { Failed } {
+    let n = c.number()?
+    if n > c.data.len() - c.at { fail bad_header() }
+    n
+}
+
+priv fn Cursor.fixed(mut c: Cursor, len: u64) -> u64 fails { Failed } {
+    let v: u64 = 0
+    for i in 0..len { v |= c.byte()? << (8 * i) }
+    v
+}
+
+priv fn Cursor.expect(mut c: Cursor, id: u64) fails { Failed } {
+    if c.number()? != id { fail bad_header() }
+}
+
+priv fn Cursor.flags(mut c: Cursor, n: u64) -> Vec<bool> fails { Failed } {
+    let out: Vec<bool> = []
+    let bits: u64 = 0
+    for i in 0..n {
+        if i & 7 == 0 { bits = c.byte()? }
+        out.push(bits & (0x80u64 >> (i & 7)) != 0)
+    }
+    out
+}
+
+/// Flags that may be left out when all are set.
+priv fn Cursor.known(mut c: Cursor, n: u64) -> Vec<bool> fails { Failed } {
+    if c.byte()? != 0 { Vec.filled(n, true) } else { c.flags(n)? }
+}
+
+priv fn Cursor.checksums(mut c: Cursor, n: u64) -> Vec<Option<u32>> fails { Failed } {
+    let out: Vec<Option<u32>> = []
+    for known in c.known(n)? {
+        let v: Option<u32> = if known { .Some(c.fixed(4)?.to_u32()) } else { .None }
+        out.push(v)
+    }
+    out
+}
+
+pub fn is_7z(head: [u8]) -> bool {
+    head.len() >= 6 && head[0] == '7' && head[1] == 'z' && head[2] == 0xbc && head[3] == 0xaf && head[4] == 0x27 && head[5] == 0x1c
+}
+
+pub fn read_7z(d: Disk, mut z: Index) needs { Watch, std.sys.Fs } fails { Failed } {
+    let c = Cursor { data: std.bytes.Bytes.new() }
+    d.exact(0, 32, mut c.data)?
+    let b = c.data.view_of()
+    if std.hash.crc32(b[12..32]).to_u64() != u32_at(b, 8) { fail bad_header() }
+    let at = u64_at(b, 12)
+    let len = u64_at(b, 20)
+    let crc = u32_at(b, 28)
+    if len == 0 { return }
+    let size = d.size()
+    if size < 32 || len > size - 32 || at > size - 32 - len { fail Failed { message: "the archive ends too early" } }
+    if len > MAX_HEADER { fail bad_header() }
+    d.exact(32 + at, len, mut c.data)?
+    if std.hash.crc32(c.data.view_of()).to_u64() != crc { fail bad_header() }
+    // The header is usually packed itself, sometimes more than once.
+    for _ in 0..8 {
+        c.at = 0
+        let id = c.number()?
+        if id == 1 {
+            c.header(mut z, size)?
+            for i in 0..z.entries.len() {
+                let k = z.entries[i].stream
+                if k == NONE { continue }
+                if z.blocks[k].is_encrypted() { z.entries[i].lock = .Stream }
+                if z.entries[i].problem.is_empty() { z.entries[i].problem = z.blocks[k].problem() }
+            }
+            return
+        }
+        if id != 0x17 { fail if z.hidden { wrong_password() } else { bad_header() } }
+        c.streams(mut z, size)?
+        if z.blocks.len() != 1 || z.blocks[0].size() > MAX_HEADER { fail bad_header() }
+        let s = Source.new()
+        if z.blocks[0].is_encrypted() { z.hidden = true }
+        c.data.clear()
+        unpack_header(mut s, d, z, mut c.data) catch { f => if z.hidden { fail maybe_password(f) } else { fail f } }
+        z.blocks.clear()
+        z.streams.clear()
+    }
+    fail bad_header()
+}
+
+priv fn unpack_header(mut s: Source, d: Disk, z: Index, mut out: std.bytes.Bytes) needs { Watch, std.sys.Fs } fails { Failed } {
+    s.open_block(z.blocks[0], z.streams, z.password)?
+    while s.left() > 0 {
+        s.next(d)?
+        out.push_bytes(s.piece())
+        s.used(s.piece().len())
+    }
+    if z.blocks[0].crc is .Some(want) && std.hash.crc32(out.view_of()) != want { fail bad_sum() }
+}
+
+/// The unpacked size of the whole block.
+pub fn Block.size(b: Block) -> u64 { if b.sizes.is_empty() { 0 } else { b.sizes[b.last_coder()] } }
+
+/// The coder whose output nobody else reads.
+pub fn Block.last_coder(b: Block) -> u64 {
+    for i in 0..b.coders.len() {
+        if !b.binds.any({ p => p.1 == i }) { return i }
+    }
+    0
+}
+
+priv fn Cursor.streams(mut c: Cursor, mut z: Index, size: u64) fails { Failed } {
+    let id = c.number()?
+    if id == 6 {
+        let at = c.number()?
+        let n = c.amount()?
+        if at > size - 32 { fail bad_header() }
+        at += 32
+        id = c.number()?
+        if id == 9 {
+            for _ in 0..n {
+                let len = c.number()?
+                if len > size - at { fail Failed { message: "the archive ends too early" } }
+                z.streams.push((at, len))
+                at += len
+            }
+            id = c.number()?
+        }
+        if z.streams.len() != n { fail bad_header() }
+        if id == 10 {
+            let _ = c.checksums(n)?
+            id = c.number()?
+        }
+        if id != 0 { fail bad_header() }
+        id = c.number()?
+    }
+    if id == 7 {
+        c.expect(11)?
+        let n = c.amount()?
+        if c.byte()? != 0 { fail bad_header() }
+        let first: u64 = 0
+        for _ in 0..n {
+            let b = c.block(first)?
+            first += b.packed.len()
+            z.blocks.push(b)
+        }
+        if first > z.streams.len() { fail bad_header() }
+        c.expect(12)?
+        for i in 0..n {
+            for _ in 0..z.blocks[i].coders.len() {
+                let len = c.number()?
+                z.blocks[i].sizes.push(len)
+            }
+        }
+        id = c.number()?
+        if id == 10 {
+            let sums = c.checksums(n)?
+            for i in 0..n { z.blocks[i].crc = sums[i] }
+            id = c.number()?
+        }
+        if id != 0 { fail bad_header() }
+        id = c.number()?
+    }
+    let counts: Vec<u64> = Vec.filled(z.blocks.len(), 1u64)
+    if id == 8 {
+        id = c.number()?
+        if id == 13 {
+            for i in 0..counts.len() { counts[i] = c.number()? }
+            id = c.number()?
+        }
+        let unknown: u64 = 0
+        for i in 0..counts.len() {
+            // The last size is not stored: it is the rest of the block.
+            let rest = z.blocks[i].size()
+            if counts[i] > 0 && counts[i] - 1 > c.data.len() - c.at { fail bad_header() }
+            for k in 0..counts[i] {
+                let len = rest
+                if k + 1 < counts[i] {
+                    if id != 9 { fail bad_header() }
+                    len = c.number()?
+                }
+                if len > rest { fail bad_header() }
+                rest -= len
+                z.blocks[i].files.push((len, .None))
+            }
+            if counts[i] == 1 && z.blocks[i].crc is .Some(_) { z.blocks[i].files[0].1 = z.blocks[i].crc } else { unknown += counts[i] }
+        }
+        if id == 9 { id = c.number()? }
+        if id == 10 {
+            let sums = c.checksums(unknown)?
+            let k: u64 = 0
+            for i in 0..counts.len() {
+                if counts[i] == 1 && z.blocks[i].crc is .Some(_) { continue }
+                for j in 0..counts[i] {
+                    z.blocks[i].files[j].1 = sums[k]
+                    k += 1
+                }
+            }
+            id = c.number()?
+        }
+        if id != 0 { fail bad_header() }
+        id = c.number()?
+    } else {
+        for i in 0..counts.len() { z.blocks[i].files.push((z.blocks[i].size(), z.blocks[i].crc)) }
+    }
+    if id != 0 { fail bad_header() }
+}
+
+priv fn Cursor.block(mut c: Cursor, first: u64) -> Block fails { Failed } {
+    let b = Block { coders: [], binds: [], packed: [], first, sizes: [], crc: .None, files: [] }
+    let n = c.number()?
+    if n == 0 || n > 32 { fail bad_header() }
+    let inputs: u64 = 0
+    for _ in 0..n {
+        let flags = c.byte()?
+        if flags & 0xc0 != 0 { fail bad_header() }
+        let id: u64 = 0
+        for _ in 0..flags & 15 { id = (id & 0x00ff_ffff_ffff_ffff) << 8 | c.byte()? }
+        let coder = Coder { id, inputs: 1, props: [] }
+        if flags & 0x10 != 0 {
+            coder.inputs = c.number()?
+            if coder.inputs == 0 || coder.inputs > 32 || c.number()? != 1 { fail bad_header() }
+        }
+        if flags & 0x20 != 0 {
+            for _ in 0..c.amount()? { coder.props.push(c.byte()?.to_u8()) }
+        }
+        inputs += coder.inputs
+        b.coders.push(coder)
+    }
+    if n - 1 > inputs { fail bad_header() }
+    for _ in 1..n {
+        let to = c.number()?
+        let from = c.number()?
+        if to >= inputs || from >= n || b.binds.any({ p => p.0 == to || p.1 == from }) { fail bad_header() }
+        b.binds.push((to, from))
+    }
+    let open = inputs - (n - 1)
+    if open == 1 {
+        for i in 0..inputs { if !b.binds.any({ p => p.0 == i }) { b.packed.push(i) } }
+    } else {
+        for _ in 0..open {
+            let i = c.number()?
+            if i >= inputs || b.packed.contains(i) || b.binds.any({ p => p.0 == i }) { fail bad_header() }
+            b.packed.push(i)
+        }
+    }
+    b
+}
+
+priv fn Cursor.header(mut c: Cursor, mut z: Index, size: u64) fails { Failed } {
+    let id = c.number()?
+    if id == 2 {
+        while true {
+            let kind = c.number()?
+            if kind == 0 { break }
+            let len = c.amount()?
+            c.at += len
+        }
+        id = c.number()?
+    }
+    if id == 3 { fail bad_header() }
+    if id == 4 {
+        c.streams(mut z, size)?
+        id = c.number()?
+    }
+    if id == 5 { c.files(mut z)?; id = c.number()? }
+    if id != 0 { fail bad_header() }
+}
+
+priv fn Cursor.files(mut c: Cursor, mut z: Index) fails { Failed } {
+    let n = c.amount()?
+    for _ in 0..n { z.entries.push(Entry { name: "" }) }
+    let empty: Vec<bool> = Vec.filled(n, false)
+    let not_folder: Vec<bool> = []
+    let anti: Vec<bool> = []
+    while true {
+        let kind = c.number()?
+        if kind == 0 { break }
+        let end = c.amount()?
+        end += c.at
+        match kind {
+            14 => { empty = c.flags(n)? },
+            15 => { not_folder = c.flags(empty.count({ e => e }))? },
+            16 => { anti = c.flags(empty.count({ e => e }))? },
+            17 => {
+                if c.byte()? != 0 { fail bad_header() }
+                for i in 0..n { z.entries[i].name = c.name(end)? }
+            },
+            20 => {
+                let known = c.known(n)?
+                if c.byte()? != 0 { fail bad_header() }
+                for i in 0..n { if known[i] { z.entries[i].modified = from_filetime(c.fixed(8)?) } }
+            },
+            21 => {
+                let known = c.known(n)?
+                if c.byte()? != 0 { fail bad_header() }
+                for i in 0..n {
+                    if !known[i] { continue }
+                    let a = c.fixed(4)?
+                    z.entries[i].attributes = .Some(a.to_u32())
+                    // A reparse point of Windows, or the mode of a link from Unix.
+                    z.entries[i].link = a & 0x400 != 0 || (a & 0x8000 != 0 && a >> 28 == 0xa)
+                    if a & 0x10 != 0 { z.entries[i].folder = true }
+                }
+            },
+            _ => (),
+        }
+        if c.at > end { fail bad_header() }
+        c.at = end
+    }
+    let block: u64 = 0
+    let inside: u64 = 0
+    let start: u64 = 0
+    let without: u64 = 0
+    for i in 0..n {
+        if empty[i] {
+            z.entries[i].folder = !(without < not_folder.len() && not_folder[without])
+            if without < anti.len() && anti[without] { z.entries[i].problem = "it only marks a deleted file" }
+            without += 1
+            continue
+        }
+        while block < z.blocks.len() && inside == z.blocks[block].files.len() {
+            block += 1
+            inside = 0
+            start = 0
+        }
+        if block == z.blocks.len() { fail bad_header() }
+        z.entries[i].folder = false
+        z.entries[i].stream = block
+        z.entries[i].offset = start
+        z.entries[i].size = z.blocks[block].files[inside].0
+        z.entries[i].crc = z.blocks[block].files[inside].1
+        start += z.entries[i].size
+        inside += 1
+    }
+}
+
+/// A name in UTF-16.
+priv fn Cursor.name(mut c: Cursor, end: u64) -> str fails { Failed } {
+    let out = std.bytes.Bytes.new()
+    while c.at + 2 <= end {
+        let u = c.fixed(2)?.to_u32()
+        if u == 0 { return out.to_str() catch { _ => fail bad_header() } }
+        if u >= 0xd800 && u < 0xdc00 && c.at + 2 <= end {
+            let low = u16_at(c.data.view_of(), c.at).to_u32()
+            if low >= 0xdc00 && low < 0xe000 {
+                c.at += 2
+                u = 0x10000 + ((u - 0xd800) << 10) + (low - 0xdc00)
+            }
+        }
+        if u >= 0xd800 && u < 0xe000 { u = 0xfffd }
+        let _ = out.push_scalar(u)
+    }
+    fail bad_header()
+}

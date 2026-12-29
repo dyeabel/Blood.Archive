@@ -1,0 +1,362 @@
+/// The packing methods of Microsoft: XPRESS with Huffman codes and LZX, for WIM files and cabinets.
+namespace arc
+
+/// Bits come in 16-bit words, the highest bit first. Behind the end are zeros.
+pub struct Bits16 { pub at: u64 = 0, buffer: u64 = 0, count: u64 = 0 }
+
+@inline
+pub fn Bits16.need(mut b: Bits16, src: [u8], n: u64) {
+    while b.count < n {
+        let word = if b.at + 2 <= src.len() { u16_at(src, b.at) } else { 0 }
+        b.at += 2
+        b.buffer = (b.buffer & 0xffff_ffff) << 16 | word
+        b.count += 16
+    }
+}
+
+@inline
+pub fn Bits16.take(mut b: Bits16, src: [u8], n: u64) -> u64 {
+    if n == 0 { return 0 }
+    b.need(src, n)
+    b.count -= n
+    (b.buffer >> b.count) & ((1u64 << n) - 1)
+}
+
+/// The next byte that is not in the buffer yet.
+priv fn Bits16.byte(mut b: Bits16, src: [u8]) -> u64 fails { Failed } {
+    if b.at >= src.len() { fail damaged() }
+    b.at += 1
+    src[b.at - 1].to_u64()
+}
+
+/// A decoder may look a little ahead, but not live from the zeros behind the end.
+priv fn Bits16.check(b: Bits16, src: [u8]) fails { Failed } { if b.at > src.len() + 4 { fail damaged() } }
+
+priv const FAST16: u64 = 11
+
+/// A canonical Huffman code with at most 16 bits.
+pub struct Code16 {
+    /// By the next bits: symbol << 4 | length; 0 for longer codes.
+    fast: Vec<u16>
+    /// By length: the first code behind those of that length, and what leads to its place in `symbols`.
+    ends: [u64; 17]
+    first: [(u64, u64); 17]
+    symbols: Vec<u16>
+}
+
+pub fn Code16.new() -> Code16 { Code16 { fast: [], ends: [0; 17], first: [(0u64, 0u64); 17], symbols: [] } }
+
+pub fn Code16.build(mut c: Code16, lengths: [u8]) fails { Failed } {
+    let counts: [u64; 17] = [0; 17]
+    for l in lengths { counts[l.to_u64()] += 1 }
+    counts[0] = 0
+    let code: u64 = 0
+    let index: u64 = 0
+    let next: [u64; 17] = [0; 17]
+    for len in 1..17 {
+        code <<= 1
+        c.first[len] = (code, index)
+        next[len] = index
+        code += counts[len]
+        index += counts[len]
+        if code > 1u64 << len { fail damaged() }
+        c.ends[len] = code << (16 - len)
+    }
+    c.symbols = Vec.filled(index, 0u16)
+    for s in 0..lengths.len() {
+        let l = lengths[s].to_u64()
+        if l > 0 {
+            c.symbols[next[l]] = s.to_u16()
+            next[l] += 1
+        }
+    }
+    c.fast = Vec.filled(1u64 << FAST16, 0u16)
+    for len in 1..FAST16 + 1 {
+        let (start, place) = c.first[len]
+        for i in 0..counts[len] {
+            let from = (start + i) << (FAST16 - len)
+            let entry = c.symbols[place + i] << 4 | len.to_u16()
+            for k in from..from + (1u64 << (FAST16 - len)) { c.fast[k] = entry }
+        }
+    }
+}
+
+@inline
+pub fn Code16.read(c: Code16, src: [u8], mut b: Bits16) -> u64 fails { Failed } {
+    b.need(src, 16)
+    let code = (b.buffer >> (b.count - 16)) & 0xffff
+    let e = c.fast[code >> (16 - FAST16)].to_u64()
+    if e != 0 {
+        b.count -= e & 15
+        return e >> 4
+    }
+    for len in 1..17 {
+        if code < c.ends[len] {
+            b.count -= len
+            let (start, index) = c.first[len]
+            return c.symbols[index + (code >> (16 - len)) - start].to_u64()
+        }
+    }
+    fail damaged()
+}
+
+pub fn xpress(src: [u8], size: u64, mut out: std.bytes.Bytes) fails { Failed } {
+    let lengths: [u8; 512] = [0; 512]
+    let table = cut(src, 0, 256)?
+    for i in 0..256 {
+        lengths[2 * i] = table[i] & 15
+        lengths[2 * i + 1] = table[i] >> 4
+    }
+    let codes = Code16.new()
+    codes.build(lengths)?
+    let b = Bits16 { at: 256 }
+    let base = out.len()
+    let end = base + size
+    out.resize(end + 32, 0)
+    let pos = base
+    while pos < end {
+        b.check(src)?
+        let symbol = codes.read(src, mut b)?
+        if symbol < 256 {
+            out.set(pos, symbol.to_u8())
+            pos += 1
+            continue
+        }
+        let bits = (symbol >> 4) & 15
+        b.need(src, 16)
+        let dist = 1u64 << bits | b.take(src, bits)
+        let len = symbol & 15
+        if len == 15 {
+            len = b.byte(src)?
+            if len == 255 { len = b.byte(src)? | b.byte(src)? << 8 } else { len += 15 }
+        }
+        len += 3
+        if dist > pos - base || len > end - pos { fail damaged() }
+        repeat(mut out.slice_mut(0, end + 32), std.u64.MAX >> 1, pos, dist, len)
+        pos += len
+    }
+    out.truncate(end)
+}
+
+/// LZX. A cabinet has one long stream that is cut into frames; in a WIM every chunk stands alone.
+pub struct Lzx {
+    cabinet: bool = false
+    window: u64 = 0
+    /// The past and the current frame; `pos` is where the next byte goes.
+    buf: std.bytes.Bytes
+    pos: u64 = 0
+    /// How much of the past is there.
+    known: u64 = 0
+    main: Code16
+    long: Code16
+    aligned: Code16
+    main_lengths: Vec<u8>
+    long_lengths: [u8; 249]
+    recent: [u64; 3]
+    kind: u64 = 0
+    /// What is left of the current block.
+    left: u64 = 0
+    /// An uncompressed block of odd length has one more byte.
+    odd: bool = false
+    /// Cabinets: how far addresses of calls were changed, once the header is read.
+    calls: Option<u64> = .None
+    frame: u64 = 0
+}
+
+priv fn slot(k: u64) -> (u64, u64) {
+    if k < 4 { return (k, 0) }
+    if k < 36 { return ((2 + (k & 1)) << (k / 2 - 1), k / 2 - 1) }
+    (262_144 + ((k - 36) << 17), 17)
+}
+
+pub fn Lzx.new() -> Lzx {
+    Lzx { buf: std.bytes.Bytes.new(), main: Code16.new(), long: Code16.new(), aligned: Code16.new(), main_lengths: [], long_lengths: [0; 249], recent: [1, 1, 1] }
+}
+
+/// `bits` is the size of the window as a power of two.
+pub fn Lzx.start(mut z: Lzx, bits: u64, cabinet: bool) fails { Failed } {
+    if bits < 15 || bits > 21 { fail damaged() }
+    let slots: u64 = if bits < 20 { 2 * bits } else if bits == 20 { 42 } else { 50 }
+    z.cabinet = cabinet
+    z.window = 1u64 << bits
+    z.buf.clear()
+    z.pos = 0
+    z.known = 0
+    z.main_lengths = Vec.filled(256 + 8 * slots, 0u8)
+    z.long_lengths = [0; 249]
+    z.recent = [1, 1, 1]
+    z.left = 0
+    z.odd = false
+    z.calls = .None
+    z.frame = 0
+}
+
+/// Code lengths are stored as differences from those of the block before.
+priv fn lzx_lengths(src: [u8], mut b: Bits16, mut lengths: [u8]) fails { Failed } {
+    let pre: [u8; 20] = [0; 20]
+    for i in 0..20 { pre[i] = b.take(src, 4).to_u8() }
+    let codes = Code16.new()
+    codes.build(pre)?
+    let at: u64 = 0
+    while at < lengths.len() {
+        b.check(src)?
+        let symbol = codes.read(src, mut b)?
+        let n: u64 = 1
+        let v: u64 = 0
+        if symbol == 17 {
+            n = 4 + b.take(src, 4)
+        } else if symbol == 18 {
+            n = 20 + b.take(src, 5)
+        } else {
+            if symbol == 19 {
+                n = 4 + b.take(src, 1)
+                symbol = codes.read(src, mut b)?
+                if symbol > 16 { fail damaged() }
+            }
+            v = (lengths[at].to_u64() + 17 - symbol) % 17
+        }
+        for _ in 0..n {
+            if at < lengths.len() { lengths[at] = v.to_u8() }
+            at += 1
+        }
+    }
+}
+
+/// Unpacks `size` bytes and appends them to `out`.
+pub fn Lzx.unpack(mut z: Lzx, src: [u8], size: u64, mut out: std.bytes.Bytes) fails { Failed } {
+    if z.pos > 2 * z.window {
+        z.buf.consume(z.pos - z.window)
+        z.pos = z.window
+    }
+    let b = Bits16 {}
+    let from = z.pos
+    let end = z.pos + size
+    z.buf.resize(end + 32, 0)
+    if z.cabinet && z.calls is .None {
+        z.calls = .Some(if b.take(src, 1) == 1 { b.take(src, 16) << 16 | b.take(src, 16) } else { 0 })
+    }
+    if !z.cabinet { z.known = 0 }
+    while z.pos < end {
+        if z.left == 0 { z.block(src, mut b)? }
+        let n = std.num.min(z.left, end - z.pos)
+        if z.kind == 3 {
+            let data = cut(src, b.at, n)?
+            let _ = std.slice.copy_bytes(mut z.buf.slice_mut(z.pos, z.pos + n), data)
+            z.pos += n
+            z.known += n
+            z.left -= n
+            b.at += n
+            if z.left == 0 {
+                if z.odd { b.at += 1 }
+                b = Bits16 { at: b.at }
+            }
+        } else {
+            z.symbols(src, mut b, z.pos + n)?
+        }
+    }
+    let at = out.len()
+    out.push_bytes(z.buf.view_range(from, end))
+    if !z.cabinet {
+        lzx_calls(mut out.slice_mut(at, at + size), 0, 12_000_000)
+    } else if z.calls is .Some(range) && range > 0 && z.frame < 32_768 {
+        lzx_calls(mut out.slice_mut(at, at + size), z.frame * 32_768, range)
+    }
+    z.frame += 1
+    z.buf.truncate(end)
+}
+
+/// Reads the head of the next block.
+priv fn Lzx.block(mut z: Lzx, src: [u8], mut b: Bits16) fails { Failed } {
+    b.check(src)?
+    z.kind = b.take(src, 3)
+    if z.cabinet {
+        z.left = b.take(src, 16) << 8 | b.take(src, 8)
+    } else if b.take(src, 1) == 1 {
+        z.left = 32_768
+    } else {
+        z.left = b.take(src, 16)
+        if z.window >= 65_536 { z.left = z.left << 8 | b.take(src, 8) }
+    }
+    if z.left == 0 { fail damaged() }
+    if z.kind == 3 {
+        // Stored; the next word starts anew, even right at a word boundary.
+        b.need(src, 1)
+        let head = cut(src, b.at, 12)?
+        for i in 0..3 { z.recent[i] = u32_at(head, 4 * i) }
+        b.at += 12
+        b.count = 0
+        z.odd = z.left % 2 == 1
+        return
+    }
+    if z.kind == 2 {
+        let lengths: [u8; 8] = [0; 8]
+        for i in 0..8 { lengths[i] = b.take(src, 3).to_u8() }
+        z.aligned.build(lengths)?
+    } else if z.kind != 1 {
+        fail damaged()
+    }
+    let all = z.main_lengths.len()
+    let lengths = z.main_lengths.view_of_mut()
+    lzx_lengths(src, mut b, mut lengths[0..256])?
+    lzx_lengths(src, mut b, mut lengths[256..all])?
+    lzx_lengths(src, mut b, mut z.long_lengths)?
+    z.main.build(z.main_lengths)?
+    z.long.build(z.long_lengths)?
+}
+
+priv fn Lzx.symbols(mut z: Lzx, src: [u8], mut b: Bits16, end: u64) fails { Failed } {
+    let from = z.pos
+    let pos = z.pos
+    let known = z.known
+    while pos < end {
+        b.check(src)?
+        let symbol = z.main.read(src, mut b)?
+        if symbol < 256 {
+            z.buf.set(pos, symbol.to_u8())
+            pos += 1
+            continue
+        }
+        symbol -= 256
+        let len = symbol & 7
+        if len == 7 { len += z.long.read(src, mut b)? }
+        len += 2
+        let k = symbol >> 3
+        let dist: u64 = 0
+        if k < 3 {
+            dist = z.recent[k]
+            z.recent[k] = z.recent[0]
+        } else {
+            let (base, extra) = slot(k)
+            let more = if z.kind == 2 && extra >= 3 { b.take(src, extra - 3) << 3 | z.aligned.read(src, mut b)? } else { b.take(src, extra) }
+            dist = base + more - 2
+            z.recent[2] = z.recent[1]
+            z.recent[1] = z.recent[0]
+        }
+        z.recent[0] = dist
+        if dist == 0 || dist > z.window || dist > known + (pos - from) || len > end - pos { fail damaged() }
+        repeat(mut z.buf.slice_mut(0, end + 32), std.u64.MAX >> 1, pos, dist, len)
+        pos += len
+    }
+    z.left -= pos - from
+    z.known += pos - from
+    z.pos = pos
+}
+
+/// The packer made the targets of x86 calls absolute, so that they repeat; this undoes it.
+@overflow(wrap)
+priv fn lzx_calls(mut b: [u8], base: u64, range: u64) {
+    if b.len() <= 10 { return }
+    let at: u64 = 0
+    while at < b.len() - 10 {
+        if b[at] != 0xe8 { at += 1; continue }
+        let to = std.bytes.load_u32_le(b, at + 1)
+        let here = (base + at).to_u32()
+        // As signed numbers: from -here up to the range.
+        if to < range.to_u32() {
+            put32(mut b, at + 1, to - here)
+        } else if here != 0 && to >= 0 - here {
+            put32(mut b, at + 1, to + range.to_u32())
+        }
+        at += 5
+    }
+}

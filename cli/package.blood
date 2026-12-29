@@ -1,0 +1,6 @@
+Package {
+    name: "arccli"
+    version: "0.7.0"
+    entry: "arccli.main"
+    deps: [Dep { name: "arc", allow_ffi: true }]
+}

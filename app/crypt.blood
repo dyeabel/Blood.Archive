@@ -1,0 +1,231 @@
+/// Passwords: how archives make keys of them, and taking the encryption off while reading.
+namespace arc
+
+@derive(Copy, Eq)
+pub enum CryptKind { Cbc, Counter, Classic }
+
+pub struct Crypt {
+    kind: CryptKind
+    aes: Aes
+    iv: [u32; 4] = [0; 4]
+    at: u64 = 0
+    /// The three keys of the old encryption of ZIP.
+    keys: [u32; 3] = [0; 3]
+    /// The checksum over the encrypted data, which only the right password can make.
+    mac: Option<Mac> = .None
+    /// What the archive says that its start is.
+    pub tag: Vec<u8> = []
+}
+
+pub fn Crypt.duplicate(c: Crypt) -> Crypt { c.clone() }
+
+pub fn wrong_password() -> Failed { Failed { message: "wrong password" } }
+
+/// These say it only with the data itself: a wrong password gives nonsense, which looks like damage.
+priv fn is_nonsense(f: Failed) -> bool {
+    f.message is "the packed data is damaged" | "the checksum does not match" | "the packed data ends too early" | "more data than the archive says" | "the archive is damaged" | "its dictionary is too large"
+}
+
+pub fn maybe_password(f: Failed) -> Failed { if is_nonsense(f) { wrong_password() } else { Failed { message: f.message.clone() } } }
+
+/// The failure with the name of the entry.
+pub fn of_entry(e: Entry, f: Failed) -> Failed {
+    let g = if e.lock is .Stream | .Classic { .. } { maybe_password(f) } else { Failed { message: f.message.clone() } }
+    Failed { message: "${printable(e.name)}: ${g.message}" }
+}
+
+pub fn password_needed() -> Failed { Failed { message: "a password is needed" } }
+
+pub fn Crypt.cbc(key: [u8], iv: [u8]) -> Crypt { Crypt { kind: .Cbc, aes: Aes.new(key), iv: words(iv) } }
+
+/// The next bytes in place. CBC takes whole blocks, except at the end.
+pub fn Crypt.undo(mut c: Crypt, mut b: [u8]) {
+    match c.kind {
+        .Cbc => {
+            let iv = c.iv
+            c.aes.cbc_decrypt(mut iv, mut b)
+            c.iv = iv
+        },
+        .Counter => {
+            if c.mac is .Some(_) { c.mac_add(b) }
+            c.aes.counter(c.at, mut b)
+            c.at += b.len()
+        },
+        .Classic => for i in 0..b.len() {
+            let v = b[i] ^ classic_pad(c.keys)
+            b[i] = v
+            classic_next(mut c.keys, v)
+        },
+    }
+}
+
+/// The same when packing.
+pub fn Crypt.apply(mut c: Crypt, mut b: [u8]) {
+    match c.kind {
+        .Cbc => {
+            let iv = c.iv
+            c.aes.cbc_encrypt(mut iv, mut b)
+            c.iv = iv
+        },
+        .Counter => {
+            c.aes.counter(c.at, mut b)
+            c.at += b.len()
+            if c.mac is .Some(_) { c.mac_add(b) }
+        },
+        .Classic => for i in 0..b.len() {
+            let v = b[i]
+            b[i] = v ^ classic_pad(c.keys)
+            classic_next(mut c.keys, v)
+        },
+    }
+}
+
+priv fn Crypt.mac_add(mut c: Crypt, b: [u8]) {
+    if c.mac is .Some(m) {
+        let n = m.clone()
+        n.inner.update(b)
+        c.mac = .Some(n)
+    }
+}
+
+// HMAC-SHA1 of data that comes in pieces.
+
+pub struct Mac { inner: std.crypto.Sha1, outer: std.crypto.Sha1 }
+
+/// `key` is not longer than 64 bytes here.
+pub fn Mac.new(key: [u8]) -> Mac {
+    let a: [u8; 64] = [0x36; 64]
+    let b: [u8; 64] = [0x5c; 64]
+    for i in 0..key.len() {
+        a[i] = a[i] ^ key[i]
+        b[i] = b[i] ^ key[i]
+    }
+    let m = Mac { inner: std.crypto.Sha1.new(), outer: std.crypto.Sha1.new() }
+    m.inner.update(a)
+    m.outer.update(b)
+    m
+}
+
+pub fn Mac.finish(m: Mac) -> [u8; 20] {
+    let n = m.clone()
+    n.outer.update(n.inner.finish())
+    n.outer.finish()
+}
+
+// The old encryption of ZIP. It is weak, but old archives use it.
+
+@overflow(wrap)
+priv fn classic_next(mut k: [u32; 3], v: u8) {
+    k[0] = crc_step(k[0], v)
+    k[1] = (k[1] + (k[0] & 0xff)) * 134_775_813 + 1
+    k[2] = crc_step(k[2], (k[1] >> 24).to_u8())
+}
+
+@overflow(wrap)
+priv fn classic_pad(k: [u32; 3]) -> u8 {
+    let t = (k[2] | 2) & 0xffff
+    ((t * (t ^ 1)) >> 8).to_u8()
+}
+
+priv const CRC_NIBBLE: [u32; 16] = [
+    0x0000_0000, 0x1db7_1064, 0x3b6e_20c8, 0x26d9_30ac, 0x76dc_4190, 0x6b6b_51f4, 0x4db2_6158, 0x5005_713c,
+    0xedb8_8320, 0xf00f_9344, 0xd6d6_a3e8, 0xcb61_b38c, 0x9b64_c2b0, 0x86d3_d2d4, 0xa00a_e278, 0xbdbd_f21c,
+]
+
+@inline
+priv fn crc_step(crc: u32, v: u8) -> u32 {
+    let c = crc ^ v.to_u32()
+    c = (c >> 4) ^ CRC_NIBBLE[(c & 15).to_u64()]
+    (c >> 4) ^ CRC_NIBBLE[(c & 15).to_u64()]
+}
+
+pub fn Crypt.classic(password: str) -> Crypt {
+    let zero: [u8; 16] = [0; 16]
+    let c = Crypt { kind: .Classic, aes: Aes.new(zero), keys: [0x1234_5678, 0x2345_6789, 0x3456_7890] }
+    for v in std.bytes.of_str(password) { classic_next(mut c.keys, v) }
+    c
+}
+
+/// AES of ZIP. `head` is the salt and two bytes that tell a wrong password at once; `.None` for one.
+pub fn Crypt.zip_aes(password: str, strength: u64, head: [u8]) -> Option<Crypt> {
+    let (c, check) = zip_keys(password, strength, head[0..4 + 4 * strength])
+    if check[0] != head[4 + 4 * strength] || check[1] != head[5 + 4 * strength] { return .None }
+    .Some(c)
+}
+
+/// The keys for a salt, and the two bytes that are stored behind it.
+pub fn zip_keys(password: str, strength: u64, salt: [u8]) -> (Crypt, [u8; 2]) {
+    let len = 8 + 8 * strength
+    let keys: Vec<u8> = Vec.filled(2 * len + 2, 0u8)
+    derive_sha1(std.bytes.of_str(password), salt, 1000, mut keys)
+    let k = keys.view_of()
+    (Crypt { kind: .Counter, aes: Aes.new(k[0..len]), mac: .Some(Mac.new(k[len..2 * len])) }, [k[2 * len], k[2 * len + 1]])
+}
+
+/// PBKDF2 with HMAC-SHA1.
+priv fn derive_sha1(password: [u8], salt: [u8], rounds: u64, mut out: Vec<u8>) {
+    let short = std.crypto.sha1(password)
+    let base = if password.len() > 64 { Mac.new(short) } else { Mac.new(password) }
+    let block: u64 = 0
+    while block * 20 < out.len() {
+        let first = base.clone()
+        first.inner.update(salt)
+        first.inner.update([0u8, 0, 0, (block + 1).to_u8()])
+        let u = first.finish()
+        let sum = u
+        for _ in 1..rounds {
+            let next = base.clone()
+            next.inner.update(u)
+            u = next.finish()
+            for i in 0..20 { sum[i] = sum[i] ^ u[i] }
+        }
+        for i in 0..20 { if block * 20 + i < out.len() { out[block * 20 + i] = sum[i] } }
+        block += 1
+    }
+}
+
+/// The key of a 7z: a hash of the password that takes long on purpose.
+pub fn sevenz_key(password: str, salt: [u8], power: u64) -> [u8; 32] {
+    let one: Vec<u8> = []
+    one.push_bytes(salt)
+    push_utf16(mut one, password)
+    let n = one.len()
+    if power == 63 {
+        let key: [u8; 32] = [0; 32]
+        for i in 0..std.num.min(32, n) { key[i] = one[i] }
+        return key
+    }
+    // Many rounds at once are faster than one by one.
+    let many: Vec<u8> = []
+    let batch = std.num.min(64, 1u64 << power)
+    for _ in 0..batch {
+        many.push_bytes(one)
+        many.push_u64_le(0)
+    }
+    let h = std.crypto.Sha256.new()
+    let k: u64 = 0
+    while k < 1u64 << power {
+        for i in 0..batch { put32(mut many.view_of_mut(), i * (n + 8) + n, (k + i).to_u32()) }
+        h.update(many.view_of())
+        k += batch
+    }
+    h.finish()
+}
+
+pub fn push_utf16(mut out: Vec<u8>, text: str) {
+    for c in text.chars() {
+        let v: u32 = c
+        if v >= 0x10000 {
+            out.push_u16_le((0xd800 + ((v - 0x10000) >> 10)).to_u16())
+            out.push_u16_le((0xdc00 + ((v - 0x10000) & 0x3ff)).to_u16())
+        } else {
+            out.push_u16_le(v.to_u16())
+        }
+    }
+}
+
+test "PBKDF2 gives what RFC 6070 says" {
+    let out: Vec<u8> = Vec.filled(20, 0u8)
+    derive_sha1(b"password", b"salt", 2, mut out)
+    assert out[0] == 0xea && out[1] == 0x6c && out[2] == 0x01 && out[19] == 0x57
+}

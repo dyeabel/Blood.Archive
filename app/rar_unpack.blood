@@ -1,0 +1,896 @@
+/// Unpacks what RAR 2.9 to 7 packed. It was written after the published source of UnRAR by Alexander L. Roshal, whose
+/// license asks for this paragraph:
+///
+/// UnRAR source code may be used in any software to handle RAR archives without limitations free of charge, but cannot be
+/// used to develop RAR (WinRAR) compatible archiver and to re-create RAR compression algorithm, which is proprietary.
+/// Distribution of modified UnRAR source code in separate form or as a part of other software is permitted, provided that
+/// full text of this paragraph, starting from "UnRAR source code" words, is included in license, or in documentation if
+/// license is not available, and in source code comments of resulting package.
+namespace arc
+
+@derive(Copy, Eq)
+priv enum RarFilterKind { Nothing, E8, E8E9, Arm, Delta, Itanium, Rgb, Audio }
+
+/// A change that the packer made to `len` bytes from `start` on, where the file starts at 0.
+@derive(Copy)
+priv struct RarFilter { kind: RarFilterKind, start: u64, len: u64, a: u64 = 0, b: u64 = 0 }
+
+pub struct Rar {
+    files: Vec<RarFile>
+    k: u64 = 0
+    active: bool = false
+    open: bool = false
+    password: Option<str> = .None
+    /// Making a key takes long, and most files have the same one.
+    keys3: Vec<(Vec<u8>, [u8; 32])>
+    keys5: Vec<(Vec<u8>, u64, Rar5Key)>
+    input: Input
+    window: Window
+    /// How many bits of the byte at `input.at` are used.
+    bit: u64 = 0
+    /// Where the current file starts in the window, as far as it was handed on.
+    from: u64 = 0
+    /// Bytes of the current file: unpacked, and handed on.
+    unpacked: u64 = 0
+    given: u64 = 0
+    ended: bool = false
+    dists: [u64; 4]
+    length: u64 = 0
+    tables: bool = false
+    /// Version 3: the next block brings its own codes in any case.
+    fresh: bool = false
+    main: Code16
+    dist: Code16
+    low: Code16
+    again: Code16
+    /// Version 5: the block that is read now, up to this bit of the input.
+    block: bool = false
+    end: u64 = 0
+    last: bool = false
+    /// Version 3: code lengths are differences from the ones before.
+    levels: Vec<u8>
+    low_dist: u64 = 0
+    low_again: u64 = 0
+    text: bool = false
+    escape: u64 = 2
+    ppmd: Ppmd
+    programs: Vec<(RarFilterKind, u64)>
+    program: u64 = 0
+    filters: Vec<RarFilter>
+    /// Data that waits until a filter has all of its own.
+    hold: std.bytes.Bytes
+    blake: Blake2sp
+    crc: u32 = 0
+    key: Option<Rar5Key> = .None
+}
+
+pub fn Rar.new() -> Rar {
+    Rar {
+        files: [], keys3: [], keys5: [], input: Input.new(), window: Window.new(), dists: [0; 4], main: Code16.new(), dist: Code16.new(), low: Code16.new(),
+        again: Code16.new(), levels: [], ppmd: Ppmd.new(), programs: [], filters: [], hold: std.bytes.Bytes.new(), blake: Blake2sp.new(),
+    }
+}
+
+pub fn Rar.stop(mut r: Rar) { r.active = false }
+pub fn Rar.active(r: Rar) -> bool { r.active }
+
+pub fn Rar.start(mut r: Rar, b: RarBlock, password: Option<str>) {
+    r.files = b.files.clone()
+    r.k = 0
+    r.active = true
+    r.open = false
+    if r.password != password {
+        r.password = password.clone()
+        r.keys3.clear()
+        r.keys5.clear()
+    }
+    let most: u64 = 0x4_0000
+    for f in b.files { most = std.num.max(most, f.window) }
+    r.window.start(most)
+    r.from = 0
+    r.dists = [0; 4]
+    r.length = 0
+    r.tables = false
+    r.fresh = false
+    r.levels = Vec.filled(404, 0u8)
+    r.text = false
+    r.escape = 2
+    r.ppmd.drop()
+    r.programs.clear()
+    r.program = 0
+}
+
+/// Appends the next piece to `out`; nothing at the end of the block.
+pub fn Rar.more(mut r: Rar, d: Disk, mut out: std.bytes.Bytes) needs { Watch, std.sys.Fs } fails { Failed } {
+    while true {
+        if r.k == r.files.len() { return }
+        // A complete file goes on to its end mark, so that a wrong checksum is reported for the right one.
+        let size = r.files[r.k].size
+        if !out.is_empty() && !(r.open && size != NONE && r.given >= size) { return }
+        if !r.open { r.open_file()? }
+        if r.files[r.k].method == 0 {
+            if r.input.at >= r.input.real && r.input.left > 0 { r.input.fill(d)? }
+            let n = r.input.real - std.num.min(r.input.at, r.input.real)
+            let data: Vec<u8> = []
+            data.push_bytes(r.input.buf.view_range(r.input.real - n, r.input.real))
+            r.input.at = r.input.real
+            r.unpacked += n
+            r.give(data, mut out)
+            r.ended = r.input.left == 0
+        } else {
+            r.window.make_room(std.u64.MAX)
+            r.from = r.window.pos
+            while true {
+                let need = if r.files[r.k].version == 29 { r.run3()? } else { r.run5()? }
+                match need {
+                    .Input => r.fill(d)?,
+                    .Room => break,
+                    .Nothing => { r.ended = true; break },
+                }
+            }
+            let data: Vec<u8> = []
+            data.push_bytes(r.window.buf.view_of()[r.from..r.window.pos])
+            r.unpacked += data.len()
+            r.from = r.window.pos
+            r.give(data, mut out)
+        }
+        if r.ended { r.end_file(mut out)? }
+    }
+}
+
+priv fn Rar.fill(mut r: Rar, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    let before = r.input.at
+    r.input.fill(d)?
+    if r.block { r.end -= 8 * (before - r.input.at) }
+}
+
+priv fn Rar.open_file(mut r: Rar) fails { Failed } {
+    let f = r.files[r.k].clone()
+    let feed = Feed { parts: f.parts.clone() }
+    r.key = .None
+    if f.lock.kind != 0 {
+        let .Some(p) = r.password.clone() else { fail password_needed() }
+        if f.lock.kind == 3 {
+            let key: Option<[u8; 32]> = .None
+            for (salt, k) in r.keys3 { if salt == f.lock.salt { key = .Some(k) } }
+            if key is .None {
+                let k = rar3_key(p, f.lock.salt)
+                r.keys3.push((f.lock.salt.clone(), k))
+                key = .Some(k)
+            }
+            if key is .Some(k) { feed.crypt = .Some(Crypt.cbc(k[0..16], k[16..32])) }
+        } else {
+            for (salt, power, k) in r.keys5 { if salt == f.lock.salt && power == f.lock.power { r.key = .Some(k.clone()) } }
+            if r.key is .None {
+                let k = rar5_key(p, f.lock.salt, f.lock.power)
+                r.keys5.push((f.lock.salt.clone(), f.lock.power, k.clone()))
+                r.key = .Some(k)
+            }
+            if r.key is .Some(k) {
+                if !f.lock.check.is_empty() && f.lock.check != k.check { fail wrong_password() }
+                feed.crypt = .Some(Crypt.cbc(k.key, f.lock.iv))
+            }
+        }
+        // Behind stored data are bytes that only fill the last block.
+        if f.method == 0 && f.size != NONE { feed.len = f.size }
+    }
+    r.input.start(move feed, 66_000)
+    r.bit = 0
+    r.block = false
+    r.last = false
+    r.unpacked = 0
+    r.given = 0
+    r.ended = false
+    r.filters.clear()
+    r.hold.clear()
+    r.blake = Blake2sp.new()
+    r.crc = 0
+    r.open = true
+}
+
+priv fn Rar.end_file(mut r: Rar, mut out: std.bytes.Bytes) fails { Failed } {
+    if !r.hold.is_empty() {
+        // The rest of a filter never came.
+        r.filters.clear()
+        let none: Vec<u8> = []
+        r.give(none, mut out)
+    }
+    let f = r.files[r.k].clone()
+    if f.size != NONE && r.given < f.size { fail ends_early() }
+    if !f.blake.is_empty() {
+        let sum = r.blake.finish()
+        if f.lock.mixed && r.key is .Some(k) { sum = rar5_blake(k, sum) }
+        if f.blake != sum { fail bad_sum() }
+    } else if f.crc is .Some(want) && r.key is .Some(k) {
+        if rar5_crc(k, r.crc) != want { fail bad_sum() }
+    }
+    r.open = false
+    r.k += 1
+}
+
+// What the filters do with the unpacked data.
+
+priv fn Rar.hand(mut r: Rar, b: [u8], mut out: std.bytes.Bytes) {
+    let f = r.files[r.k].size
+    // Whatever comes behind the last byte does not belong to the file.
+    let n = if f == NONE { b.len() } else { std.num.min(b.len(), f - std.num.min(f, r.given)) }
+    r.given += b.len()
+    r.keep(b[0..n], mut out)
+}
+
+priv fn Rar.keep(mut r: Rar, b: [u8], mut out: std.bytes.Bytes) {
+    if !r.files[r.k].blake.is_empty() { r.blake.update(b) } else if r.files[r.k].crc is .Some(_) { r.crc = std.hash.crc32_from(r.crc, b) }
+    out.push_bytes(b)
+}
+
+priv fn Rar.give(mut r: Rar, b: Vec<u8>, mut out: std.bytes.Bytes) {
+    if r.filters.is_empty() && r.hold.is_empty() { return r.hand(b, mut out) }
+    r.hold.push_bytes(b)
+    while true {
+        let n = r.hold.len()
+        if !r.filters.is_empty() {
+            let f = r.filters[0]
+            if f.start < r.given {
+                let _ = r.filters.remove(0) catch { _ => f }
+                continue
+            }
+            n = std.num.min(n, f.start - r.given)
+            if n == 0 {
+                if r.hold.len() < f.len { return }
+                let data: Vec<u8> = []
+                data.push_bytes(r.hold.view_range(0, f.len))
+                r.hold.consume(f.len)
+                let at = r.given
+                // Version 3 can have several for the same place.
+                while !r.filters.is_empty() && r.filters[0].start == f.start && r.filters[0].len == f.len {
+                    let g = r.filters[0]
+                    data = g.undo(data, at)
+                    let _ = r.filters.remove(0) catch { _ => g }
+                }
+                r.hand(data, mut out)
+                continue
+            }
+        }
+        if n == 0 { return }
+        let data: Vec<u8> = []
+        data.push_bytes(r.hold.view_range(0, n))
+        r.hold.consume(n)
+        r.hand(data, mut out)
+    }
+}
+
+priv fn Rar.add_filter(mut r: Rar, f: RarFilter) fails { Failed } {
+    if r.filters.len() >= 8192 { fail damaged() }
+    let k = r.filters.len()
+    while k > 0 && r.filters[k - 1].start > f.start { k -= 1 }
+    r.filters.insert(k, f) catch { _ => () }
+}
+
+/// How many bytes of the file are unpacked now.
+priv fn Rar.place(r: Rar) -> u64 { r.unpacked + (r.window.pos - r.from) }
+
+@overflow(wrap)
+priv fn RarFilter.undo(f: RarFilter, data: Vec<u8>, at: u64) -> Vec<u8> {
+    let b = data.clone()
+    let n = b.len()
+    match f.kind {
+        .Nothing => (),
+        .E8 | .E8E9 => {
+            let i: u64 = 0
+            while i + 4 < n {
+                let c = b[i]
+                i += 1
+                if c != 0xe8 && !(c == 0xe9 && f.kind is .E8E9) { continue }
+                // Version 5 counts only up to 16 MB, 3 does not.
+                let here = (i + at).to_u32()
+                if f.a == 5 { here &= 0xff_ffff }
+                let v = std.bytes.load_u32_le(b, i)
+                if v >= 0x8000_0000 {
+                    if v + here < 0x8000_0000 { put32(mut b, i, v + 0x100_0000) }
+                } else if v < 0x100_0000 {
+                    put32(mut b, i, v - here)
+                }
+                i += 4
+            }
+        },
+        .Arm => {
+            let i: u64 = 0
+            while i + 3 < n {
+                if b[i + 3] == 0xeb {
+                    let v = (std.bytes.load_u32_le(b, i) & 0xff_ffff) - ((at + i) / 4).to_u32()
+                    put32(mut b, i, 0xeb00_0000 | (v & 0xff_ffff))
+                }
+                i += 4
+            }
+        },
+        .Delta => {
+            let from: u64 = 0
+            if f.a == 0 || f.a > 1024 { return b }
+            for c in 0..f.a {
+                let v: u8 = 0
+                let i = c
+                while i < n {
+                    v -= data[from]
+                    from += 1
+                    b[i] = v
+                    i += f.a
+                }
+            }
+        },
+        .Itanium => {
+            let i: u64 = 0
+            while i + 21 < n {
+                let slots = IA64_SLOTS[(b[i] & 31).to_u64()]
+                for k in 0u64..3 {
+                    if (slots >> k.to_u32()) & 1 == 0 { continue }
+                    let bit = 41 * k + 5
+                    if bits_of(b, i, bit + 37, 4) != 5 { continue }
+                    let v = (bits_of(b, i, bit + 13, 20) - (at + i) / 16) & 0xf_ffff
+                    let place = i + (bit + 13) / 8
+                    let shift = ((bit + 13) % 8).to_u32()
+                    let w = std.bytes.load_u32_le(b, place)
+                    put32(mut b, place, (w & ~(0xf_ffffu32 << shift)) | v.to_u32() << shift)
+                }
+                i += 16
+            }
+        },
+        .Rgb => {
+            if f.a < 3 || n < 3 || f.a - 3 > n || f.b > 2 { return b }
+            let width = f.a - 3
+            let from: u64 = 0
+            for c in 0u64..3 {
+                let left: i32 = 0
+                let i = c
+                while i < n {
+                    let guess = left
+                    if i >= width + 3 {
+                        let up = b[i - width].to_i32()
+                        let corner = b[i - width - 3].to_i32()
+                        let p = left + up - corner
+                        let pa = distance(p, left)
+                        let pb = distance(p, up)
+                        let pc = distance(p, corner)
+                        guess = if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { corner }
+                    }
+                    left = (guess - data[from].to_i32()) & 255
+                    from += 1
+                    b[i] = left.to_u8()
+                    i += 3
+                }
+            }
+            let i = f.b
+            while i + 2 < n {
+                let g = b[i + 1]
+                b[i] += g
+                b[i + 2] += g
+                i += 3
+            }
+        },
+        .Audio => {
+            if f.a == 0 || f.a > 128 { return b }
+            let from: u64 = 0
+            for c in 0..f.a { undo_audio(data, mut b, mut from, c, f.a) }
+        },
+    }
+    b
+}
+
+priv fn distance(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
+
+priv fn bits_of(b: [u8], i: u64, bit: u64, n: u64) -> u64 { (u32_at(b, i + bit / 8) >> (bit % 8)) & ((1u64 << n) - 1) }
+
+@overflow(wrap)
+priv fn signed_byte(v: i32) -> i32 { ((v & 255) ^ 128) - 128 }
+
+/// Guesses each value from the three changes before it, and learns every 32 values how much each of them counts.
+@overflow(wrap)
+priv fn undo_audio(data: Vec<u8>, mut b: Vec<u8>, mut from: u64, first: u64, step: u64) {
+    let before: i32 = 0
+    let change: i32 = 0
+    let d: [i32; 3] = [0; 3]
+    let k: [i32; 3] = [0; 3]
+    let miss: [i32; 7] = [0; 7]
+    let count: u64 = 0
+    let i = first
+    while i < b.len() {
+        d[2] = d[1]
+        d[1] = change - d[0]
+        d[0] = change
+        let guess = ((8 * before + k[0] * d[0] + k[1] * d[1] + k[2] * d[2]) >> 3) & 255
+        let v = data[from].to_i32()
+        from += 1
+        let now = guess - v
+        b[i] = (now & 255).to_u8()
+        change = signed_byte(now - before)
+        // The packer keeps the value without cutting it to a byte only for the difference above.
+        before = now & 255
+        let e = signed_byte(v) << 3
+        miss[0] += distance(e, 0)
+        for j in 0..3 {
+            miss[2 * j + 1] += distance(e - d[j], 0)
+            miss[2 * j + 2] += distance(e + d[j], 0)
+        }
+        if count & 31 == 0 {
+            let best: u64 = 0
+            for j in 1..7 { if miss[j] < miss[best] { best = j } }
+            miss = [0; 7]
+            if best > 0 {
+                let j = (best - 1) / 2
+                if best % 2 == 1 { if k[j] >= -16 { k[j] -= 1 } } else if k[j] < 16 { k[j] += 1 }
+            }
+        }
+        count += 1
+        i += step
+    }
+}
+
+// Reading bits, the highest one of a byte first.
+
+@inline
+priv fn Rar.peek(r: Rar) -> u64 { std.bytes.load_u64_be(r.input.buf.view_of(), r.input.at) << r.bit }
+
+@inline
+priv fn Rar.skip(mut r: Rar, n: u64) {
+    let b = r.bit + n
+    r.input.at += b >> 3
+    r.bit = b & 7
+}
+
+@inline
+priv fn Rar.take(mut r: Rar, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let v = r.peek() >> (64 - n)
+    r.skip(n)
+    v
+}
+
+/// The symbol at the start of `bits`, and its length.
+@inline
+priv fn Code16.first(c: Code16, bits: u64) -> (u64, u64) fails { Failed } {
+    let code = bits >> 48
+    let e = c.fast[code >> 5].to_u64()
+    if e != 0 { return (e >> 4, e & 15) }
+    c.slow(code)?
+}
+
+priv fn Code16.slow(c: Code16, code: u64) -> (u64, u64) fails { Failed } {
+    for len in 1..17 {
+        if code < c.ends[len] {
+            let (start, index) = c.first[len]
+            return (c.symbols[index + (code >> (16 - len)) - start].to_u64(), len)
+        }
+    }
+    fail damaged()
+}
+
+@inline
+priv fn Rar.main_symbol(mut r: Rar) -> u64 fails { Failed } {
+    let (v, n) = r.main.first(r.peek())?
+    r.skip(n)
+    v
+}
+
+@inline
+priv fn Rar.dist_symbol(mut r: Rar) -> u64 fails { Failed } {
+    let (v, n) = r.dist.first(r.peek())?
+    r.skip(n)
+    v
+}
+
+@inline
+priv fn Rar.low_symbol(mut r: Rar) -> u64 fails { Failed } {
+    let (v, n) = r.low.first(r.peek())?
+    r.skip(n)
+    v
+}
+
+@inline
+priv fn Rar.again_symbol(mut r: Rar) -> u64 fails { Failed } {
+    let (v, n) = r.again.first(r.peek())?
+    r.skip(n)
+    v
+}
+
+@inline
+priv fn Rar.copy_back(mut r: Rar, dist: u64, len: u64) fails { Failed } {
+    if dist == 0 || dist > r.window.known || dist > r.window.dict { fail damaged() }
+    r.window.repeat(dist, len)
+}
+
+@inline
+priv fn Rar.literal(mut r: Rar, v: u64) {
+    r.window.buf[r.window.pos] = v.to_u8()
+    r.window.pos += 1
+    r.window.known += 1
+}
+
+@inline
+priv fn Rar.remember(mut r: Rar, dist: u64) {
+    r.dists[3] = r.dists[2]
+    r.dists[2] = r.dists[1]
+    r.dists[1] = r.dists[0]
+    r.dists[0] = dist
+}
+
+@inline
+priv fn Rar.recall(mut r: Rar, k: u64) -> u64 {
+    let dist = r.dists[k]
+    let i = k
+    while i > 0 {
+        r.dists[i] = r.dists[i - 1]
+        i -= 1
+    }
+    r.dists[0] = dist
+    dist
+}
+
+/// The code lengths of the codes. Version 3 adds them to the ones before.
+priv fn Rar.code_lengths(mut r: Rar, count: u64, add: bool) -> Vec<u8> fails { Failed } {
+    let pre: [u8; 20] = [0; 20]
+    let i: u64 = 0
+    while i < 20 {
+        let n = r.take(4)
+        if n == 15 {
+            let zeros = r.take(4)
+            if zeros > 0 { i += zeros + 2; continue }
+        }
+        pre[i] = n.to_u8()
+        i += 1
+    }
+    let codes = Code16.new()
+    codes.build(pre)?
+    let out: Vec<u8> = Vec.filled(count, 0u8)
+    i = 0
+    while i < count {
+        if r.input.at > r.input.real { fail ends_early() }
+        let (v, len) = codes.first(r.peek())?
+        r.skip(len)
+        if v < 16 {
+            out[i] = if add { (v.to_u8() + r.levels[i]) & 15 } else { v.to_u8() }
+            i += 1
+            continue
+        }
+        let n = if v & 1 == 0 { r.take(3) + 3 } else { r.take(7) + 11 }
+        if v < 18 && i == 0 { fail damaged() }
+        for _ in 0..n {
+            if i == count { break }
+            if v < 18 { out[i] = out[i - 1] }
+            i += 1
+        }
+    }
+    out
+}
+
+// Versions 5 and 7.
+
+priv fn Rar.run5(mut r: Rar) -> Need fails { Failed } {
+    if r.window.copy_len > 0 { r.window.repeat(r.window.copy_dist, r.window.copy_len) }
+    while true {
+        if r.window.pos >= r.window.limit { return .Room }
+        if r.input.at > r.input.safe() || r.input.buf.is_empty() { return .Input }
+        if !r.block {
+            if r.last { return .Nothing }
+            r.block5()?
+            continue
+        }
+        if 8 * r.input.at + r.bit >= r.end { r.block = false; continue }
+        let v = r.main_symbol()?
+        if v < 256 { r.literal(v); continue }
+        if v >= 262 {
+            let len = r.length5(v - 262)
+            let s = r.dist_symbol()?
+            let dist = s + 1
+            if s >= 4 {
+                let bits = s / 2 - 1
+                dist = ((2 | (s & 1)) << bits) + 1
+                if bits >= 4 {
+                    dist += r.take(bits - 4) << 4
+                    dist += r.low_symbol()?
+                } else {
+                    dist += r.take(bits)
+                }
+            }
+            if dist > 0x100 { len += if dist > 0x4_0000 { 3u64 } else if dist > 0x2000 { 2 } else { 1 } }
+            r.remember(dist)
+            r.length = len
+            r.copy_back(dist, len)?
+        } else if v >= 258 {
+            let dist = r.recall(v - 258)
+            let s = r.again_symbol()?
+            r.length = r.length5(s)
+            r.copy_back(dist, r.length)?
+        } else if v == 257 {
+            if r.length > 0 { r.copy_back(r.dists[0], r.length)? }
+        } else {
+            let start = r.number5()
+            let len = r.number5()
+            let kind = r.take(3)
+            let f = RarFilter { kind: match kind { 0 => .Delta, 1 => .E8, 2 => .E8E9, 3 => .Arm, _ => .Nothing }, start: r.place() + start, len, a: if kind == 0 { r.take(5) + 1 } else { 5 } }
+            if len > 0 && len <= 0x40_0000 { r.add_filter(f)? }
+        }
+    }
+    .Nothing
+}
+
+@inline
+priv fn Rar.length5(mut r: Rar, slot: u64) -> u64 {
+    if slot < 8 { return slot + 2 }
+    let bits = slot / 4 - 1
+    2 + ((4 | (slot & 3)) << bits) + r.take(bits)
+}
+
+priv fn Rar.number5(mut r: Rar) -> u64 {
+    let n = r.take(2) + 1
+    let v: u64 = 0
+    for i in 0..n { v |= r.take(8) << (8 * i) }
+    v
+}
+
+priv fn Rar.block5(mut r: Rar) fails { Failed } {
+    if r.bit > 0 { r.skip(8 - r.bit) }
+    let flags = r.take(8)
+    let sum = r.take(8)
+    let n = ((flags >> 3) & 3) + 1
+    if n == 4 { fail damaged() }
+    let size: u64 = 0
+    for i in 0..n { size |= r.take(8) << (8 * i) }
+    if sum != 0x5a ^ flags ^ (size & 255) ^ ((size >> 8) & 255) ^ ((size >> 16) & 255) { fail damaged() }
+    r.end = 8 * (r.input.at + size) + (flags & 7) + 1 - 8
+    r.block = true
+    r.last = flags & 0x40 != 0
+    if flags & 0x80 != 0 {
+        let far: u64 = if r.files[r.k].version == 70 { 80 } else { 64 }
+        let l = r.code_lengths(306 + far + 16 + 44, false)?
+        let v = l.view_of()
+        r.main.build(v[0..306])?
+        r.dist.build(v[306..306 + far])?
+        r.low.build(v[306 + far..322 + far])?
+        r.again.build(v[322 + far..366 + far])?
+        r.tables = true
+    }
+    if !r.tables { fail damaged() }
+}
+
+// Version 3.
+
+priv const LENGTHS3: [u8; 28] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224]
+priv const LENGTH_BITS3: [u8; 28] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]
+priv const SHORT3: [u8; 8] = [0, 4, 8, 16, 32, 64, 128, 192]
+priv const SHORT_BITS3: [u8; 8] = [2, 2, 3, 4, 5, 6, 6, 6]
+
+/// Where the distances of a slot start, and how many bits follow.
+@inline
+priv fn dist3(slot: u64) -> (u64, u64) {
+    if slot < 4 { return (slot, 0) }
+    if slot < 34 { return ((2 + (slot & 1)) << (slot / 2 - 1), slot / 2 - 1) }
+    if slot < 48 { return ((slot - 32) << 16, 16) }
+    ((slot - 44) << 18, 18)
+}
+
+priv fn Rar.run3(mut r: Rar) -> Need fails { Failed } {
+    if r.window.copy_len > 0 { r.window.repeat(r.window.copy_dist, r.window.copy_len) }
+    while true {
+        if r.window.pos >= r.window.limit { return .Room }
+        if r.input.at > r.input.safe() || r.input.buf.is_empty() { return .Input }
+        if !r.block {
+            // A file that goes on with the codes of the one before has no tables.
+            if r.fresh || !r.tables { r.tables3()? }
+            r.fresh = false
+            r.block = true
+            r.end = std.u64.MAX >> 1
+            continue
+        }
+        if r.text {
+            if r.text3()? { return .Nothing }
+            continue
+        }
+        let v = r.main_symbol()?
+        if v < 256 { r.literal(v); continue }
+        if v >= 271 {
+            let len = LENGTHS3[v - 271].to_u64() + 3 + r.take(LENGTH_BITS3[v - 271].to_u64())
+            let (base, bits) = dist3(r.dist_symbol()?)
+            let dist = base + 1
+            if bits >= 4 {
+                dist += r.take(bits - 4) << 4
+                if r.low_again > 0 {
+                    r.low_again -= 1
+                    dist += r.low_dist
+                } else {
+                    let low = r.low_symbol()?
+                    if low == 16 {
+                        r.low_again = 15
+                        dist += r.low_dist
+                    } else {
+                        dist += low
+                        r.low_dist = low
+                    }
+                }
+            } else {
+                dist += r.take(bits)
+            }
+            if dist >= 0x2000 { len += if dist >= 0x4_0000 { 2u64 } else { 1 } }
+            r.remember(dist)
+            r.length = len
+            r.copy_back(dist, len)?
+        } else if v >= 263 {
+            let dist = SHORT3[v - 263].to_u64() + 1 + r.take(SHORT_BITS3[v - 263].to_u64())
+            r.remember(dist)
+            r.length = 2
+            r.copy_back(dist, 2)?
+        } else if v >= 259 {
+            let dist = r.recall(v - 259)
+            let s = r.again_symbol()?
+            r.length = LENGTHS3[s].to_u64() + 2 + r.take(LENGTH_BITS3[s].to_u64())
+            r.copy_back(dist, r.length)?
+        } else if v == 258 {
+            if r.length > 0 { r.copy_back(r.dists[0], r.length)? }
+        } else if v == 257 {
+            let first = r.take(8)
+            let n = (first & 7) + 1
+            if n == 7 { n = r.take(8) + 7 } else if n == 8 { n = r.take(16) }
+            let code: Vec<u8> = []
+            for _ in 0..n {
+                if r.input.at + 64 > r.input.buf.len() { fail ends_early() }
+                code.push_byte(r.take(8).to_u8())
+            }
+            r.program3(first, code)?
+        } else {
+            // The end of the block: 1 for new codes, 00 and 01 for the end of the file without and with them.
+            let same_file = r.take(1) == 1
+            let new_codes = same_file || r.take(1) == 1
+            r.tables = !new_codes
+            if !same_file { return .Nothing }
+            r.fresh = true
+            r.block = false
+        }
+    }
+    .Nothing
+}
+
+priv fn Rar.tables3(mut r: Rar) fails { Failed } {
+    if r.bit > 0 { r.skip(8 - r.bit) }
+    if r.take(1) == 1 {
+        // PPMd. Its first byte says how much of the model is new.
+        let flags = r.take(7)
+        r.text = true
+        let memory = if flags & 0x20 != 0 { r.take(8) + 1 } else { 0 }
+        if flags & 0x40 != 0 { r.escape = r.take(8) }
+        if memory > 0 {
+            let order = (flags & 31) + 1
+            if order > 16 { order = 16 + (order - 16) * 3 }
+            if order == 1 { fail damaged() }
+            r.ppmd.start(order, memory << 20, true)
+        } else if !r.ppmd.ready() {
+            fail damaged()
+        }
+        return r.ppmd.begin(mut r.input)?
+    }
+    r.text = false
+    r.low_dist = 0
+    r.low_again = 0
+    if r.take(1) == 0 { r.levels = Vec.filled(404, 0u8) }
+    let l = r.code_lengths(404, true)?
+    let v = l.view_of()
+    r.main.build(v[0..299])?
+    r.dist.build(v[299..359])?
+    r.low.build(v[359..376])?
+    r.again.build(v[376..404])?
+    r.levels = l
+    r.tables = true
+}
+
+priv fn Rar.text_byte(mut r: Rar) -> u64 fails { Failed } {
+    if r.input.at + 64 > r.input.buf.len() { fail ends_early() }
+    let v = r.ppmd.symbol(mut r.input)
+    if v == NO_SYMBOL { fail damaged() }
+    v
+}
+
+/// One step of text; `true` at the end of the file.
+priv fn Rar.text3(mut r: Rar) -> bool fails { Failed } {
+    let v = r.text_byte()?
+    if v != r.escape { r.literal(v); return false }
+    match r.text_byte()? {
+        0 => {
+            r.fresh = true
+            r.block = false
+        },
+        2 => return true,
+        3 => {
+            let first = r.text_byte()?
+            let n = (first & 7) + 1
+            if n == 7 { n = r.text_byte()? + 7 } else if n == 8 { n = r.text_byte()? << 8 | r.text_byte()? }
+            let code: Vec<u8> = []
+            for _ in 0..n { code.push_byte(r.text_byte()?.to_u8()) }
+            r.program3(first, code)?
+        },
+        4 => {
+            let dist: u64 = 0
+            for _ in 0..3 { dist = dist << 8 | r.text_byte()? }
+            let len = r.text_byte()? + 32
+            r.copy_back(dist + 2, len)?
+        },
+        5 => {
+            let len = r.text_byte()? + 4
+            r.copy_back(1, len)?
+        },
+        _ => r.literal(r.escape),
+    }
+    false
+}
+
+/// Bits of a small program.
+priv struct CodeBits { b: Vec<u8>, at: u64 = 0 }
+
+priv fn CodeBits.take(mut c: CodeBits, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        let k = c.at / 8
+        v = v << 1 | (if k < c.b.len() { (c.b[k].to_u64() >> (7 - c.at % 8)) & 1 } else { 0 })
+        c.at += 1
+    }
+    v
+}
+
+priv fn CodeBits.number(mut c: CodeBits) -> u64 {
+    match c.take(2) {
+        0 => c.take(4),
+        1 => {
+            let v = c.take(8)
+            if v < 16 { 0xffff_ff00 | (v << 4 | c.take(4)) } else { v }
+        },
+        2 => c.take(16),
+        _ => c.take(32),
+    }
+}
+
+/// Version 3 stores filters as programs for a small machine. The packer knows only six, and those are done here.
+@overflow(wrap)
+priv fn Rar.program3(mut r: Rar, first: u64, code: Vec<u8>) fails { Failed } {
+    let c = CodeBits { b: code.clone() }
+    let k = r.program
+    if first & 0x80 != 0 {
+        k = c.number()
+        if k == 0 {
+            r.programs.clear()
+            r.filters.clear()
+        } else {
+            k -= 1
+        }
+    }
+    if k > r.programs.len() || k > 8192 { fail damaged() }
+    r.program = k
+    let new = k == r.programs.len()
+    if new { r.programs.push((.Nothing, 0)) }
+    let start = c.number()
+    if first & 0x40 != 0 { start += 258 }
+    let len = r.programs[k].1
+    if first & 0x20 != 0 {
+        len = c.number()
+        r.programs[k].1 = len
+    }
+    let registers: [u64; 7] = [0; 7]
+    registers[4] = len
+    if first & 0x10 != 0 {
+        let mask = c.take(7)
+        for i in 0u64..7 { if (mask >> i) & 1 == 1 { registers[i] = c.number() } }
+    }
+    if new {
+        let n = c.number()
+        if n == 0 || n >= 0x1_0000 || c.at / 8 + n > code.len() { fail damaged() }
+        let program: Vec<u8> = []
+        for _ in 0..n { program.push_byte(c.take(8).to_u8()) }
+        r.programs[k].0 = match (n, std.hash.crc32(program)) {
+            (53, 0xad57_6887) => .E8,
+            (57, 0x3cd7_e57e) => .E8E9,
+            (120, 0x3769_893f) => .Itanium,
+            (29, 0x0e06_077d) => .Delta,
+            (149, 0x1c2c_5dc8) => .Rgb,
+            (216, 0xbc85_e701) => .Audio,
+            _ => fail Failed { message: "a filter of its data is not supported" },
+        }
+    }
+    if registers[4] != len || len > 0x4_0000 { fail damaged() }
+    if len == 0 { return }
+    r.add_filter(RarFilter { kind: r.programs[k].0, start: r.place() + (start & (r.window.dict - 1)), len, a: registers[0], b: registers[1] })?
+}

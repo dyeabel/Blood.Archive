@@ -1,0 +1,81 @@
+/// Turns entry names of an archive into paths that stay inside the target folder.
+namespace arc
+
+/// Why an entry name must not become a path.
+@derive(Copy, Eq, Show)
+pub enum BadName { Empty, Absolute, Parent }
+
+/// What a person reads after the name of a skipped entry.
+pub fn BadName.reason(b: BadName) -> str {
+    match b {
+        .Empty => "the name is empty",
+        .Absolute => "absolute path",
+        .Parent => "the path leads out of the folder ('..')",
+    }
+}
+
+/// The relative path, with forward slashes, that entry `raw` stands for. What Windows cannot store is changed.
+pub fn safe_name(raw: str) -> str fails { BadName } {
+    let slashed = raw.replace("\\", "/")
+    if slashed.starts_with("/") { fail BadName.Absolute }
+    if slashed.len() >= 2 && slashed.byte(1) == ':' && ((slashed.byte(0) | 32) >= 'a' && (slashed.byte(0) | 32) <= 'z') { fail BadName.Absolute }
+    let parts: Vec<str> = []
+    for part in slashed.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part.trim_end() == ".." { fail BadName.Parent }
+        parts.push(safe_part(part))
+    }
+    if parts.is_empty() { fail BadName.Empty }
+    std.text.join(parts, "/")
+}
+
+/// `:` would write into an alternate data stream, dots and spaces at the end get dropped, and a device is no file.
+priv fn safe_part(part: str) -> str {
+    let end = part.len()
+    while end > 0 && (part.byte(end - 1) == '.' || part.byte(end - 1) == ' ') { end -= 1 }
+    let out = std.bytes.Bytes.new()
+    if end == 0 || is_device(part[0..end]) { out.push_byte('_') }
+    for i in 0..end {
+        let c = part.byte(i)
+        let bad = c < ' ' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'
+        out.push_byte(if bad { '_' } else { c })
+    }
+    out.to_str() ?? "_"
+}
+
+/// The path without marks for folders and for the current one, for showing and comparing. It may still be unsafe.
+pub fn plain_name(raw: str) -> str {
+    let parts: Vec<str> = []
+    for part in raw.replace("\\", "/").split("/") { if !part.is_empty() && part != "." { parts.push(part.clone()) } }
+    std.text.join(parts, "/")
+}
+
+/// `NUL`, `nul.txt` and `COM¹` all open a device instead of a file.
+priv fn is_device(part: str) -> bool {
+    let stem = part.split(".")[0].trim()
+    let name = std.text.ascii_lower_str(stem).replace("¹", "1").replace("²", "2").replace("³", "3")
+    for device in ["con", "prn", "aux", "nul", "conin$$", "conout$$"] {
+        if name == device { return true }
+    }
+    name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) && name.byte(3) >= '1' && name.byte(3) <= '9'
+}
+
+/// `text` without control characters, so that a name cannot send commands to the terminal.
+pub fn printable(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c < ' ' || c == 0x7f {
+            out.push_byte('?')
+        } else if c == 0xc2 && i + 1 < bytes.len() && bytes[i + 1] < 0xa0 {
+            out.push_byte('?')
+            i += 1
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out.to_str() ?? "?"
+}

@@ -1,0 +1,885 @@
+/// What happens when the user does something, and when work ends. Nothing here touches a file: that is what the wishes are for.
+namespace arcwin
+
+@derive(Copy, Eq)
+pub enum Act {
+    Open, OpenInside, OpenWith, Edit, Enter, Program
+    OpenArchive, CloseArchive, Create, Several, Up, Refresh, TypePath, Find
+    ExtractTo, ExtractHere, ExtractFolder, ExtractSmart, ExtractSelected, Test
+    Rename, Delete, AddFiles, AddFolder, Update, NewFolder, Sums, Reveal, Copy, Paste
+    All, Nothing, Flat, Hidden, Info, Names, Settings, About, Stop, Project
+}
+
+@derive(Copy, Eq)
+pub enum Step { Up, Down, PageUp, PageDown, First, Last }
+
+@derive(Copy, Eq)
+pub enum Switch { Dark, Light, InMenu, InTypes, Updates, Verify, Recycle, Solid, More, Plain, Elsewhere, Beside, CheckUpdate, Restart, Page, DefaultApps, FindEditor, FindRar, Standard, Backup, Mail, Remember, AddInputs, AddFolderInput, AddParcels, ClearInputs, ClearParcels }
+
+pub enum Msg {
+    None
+    Do { act: Act }
+    Row { at: u64, clicks: u32, right: bool, shift: bool, ctrl: bool, x: f32, y: f32 }
+    Moved { x: f32, y: f32 }
+    Released
+    Blank { right: bool, x: f32, y: f32 }
+    Wheel { by: f32 }
+    Slide { to: f32 }
+    Go { step: Step, shift: bool }
+    /// A part of the path; `shelf` is `arc.NONE` for the disk.
+    Crumb { shelf: u64, path: str }
+    Sort { by: Column }
+    Field { field: u8, change: ui.FieldChange }
+    Secret { add: str, back: bool }
+    Paste
+    Show { menu: Menu, x: f32, y: f32 }
+    Choice { menu: Menu, at: u64 }
+    Level { at: u64 }
+    Mode { at: u64 }
+    Set { what: Switch }
+    Remove { at: u64 }
+    Preset { at: u64, remove: bool }
+    /// The main button of a dialog, and the others.
+    Accept
+    Other { at: u64 }
+    Close
+    Sized { w: f32, h: f32 }
+    Shut
+    Tick
+}
+
+pub const FORMATS: [arc.Format; 12] = [.Zip, .SevenZip, .Rar, .TarGz, .TarXz, .TarZst, .TarBz2, .Tar, .Gz, .Xz, .Zst, .Bz2]
+pub const LEVELS: [arc.Level; 4] = [.Store, .Fast, .Normal, .Maximum]
+pub const MODES: [arc.AddMode; 5] = [.Fail, .Replace, .Update, .Freshen, .Sync]
+/// In MB; FAT32 takes files of up to 4 GB less one byte.
+pub const PARTS: [(str, u64); 6] = [("Do not split", 0), ("10 MB", 10), ("25 MB (e-mail)", 25), ("100 MB", 100), ("700 MB", 700), ("4 GB (FAT32)", 4095)]
+pub const DICTIONARIES: [u64; 9] = [0, 1, 4, 16, 32, 64, 128, 256, 512]
+pub const PAGES: [(str, str); 12] = [
+    ("Automatic", "auto"), ("UTF-8", "utf8"), ("DOS, United States (437)", "437"), ("DOS, Western Europe (850)", "850"), ("DOS, Central Europe (852)", "852"), ("DOS, Cyrillic (866)", "866"),
+    ("Windows, Central Europe (1250)", "1250"), ("Windows, Cyrillic (1251)", "1251"), ("Windows, Western Europe (1252)", "1252"), ("Japanese (Shift JIS)", "932"), ("Chinese (GBK)", "936"), ("Korean (949)", "949"),
+]
+
+pub fn is_single(f: arc.Format) -> bool { f is .Gz | .Xz | .Zst | .Bz2 }
+
+pub fn ending(f: arc.Format) -> str {
+    match f { .Zip => "zip", .SevenZip => "7z", .TarGz => "tar.gz", .TarXz => "tar.xz", .TarZst => "tar.zst", .TarBz2 => "tar.bz2", .Tar => "tar", .Gz => "gz", .Xz => "xz", .Zst => "zst", .Bz2 => "bz2", .Rar => "rar", _ => "" }
+}
+
+/// The largest dictionary of the format in MB, 0 when it has none to choose.
+pub fn largest(f: arc.Format) -> u64 { match f { .SevenZip | .Xz | .TarXz => 512, .Zst | .TarZst => 128, _ => 0 } }
+pub fn can_split(f: arc.Format) -> bool { f is .Zip | .SevenZip }
+pub fn has_threads(f: arc.Format) -> bool { f is .Zip || largest(f) > 0 }
+
+/// The formats that fit the files: one stream holds one file, and a TAR in it holds anything.
+pub fn State.formats(s: State) -> Vec<arc.Format> {
+    let out: Vec<arc.Format> = []
+    for f in FORMATS { if (s.one_file || !is_single(f)) && !(f is .Rar && s.rar.is_empty()) { out.push(f) } }
+    out
+}
+
+/// How many threads can be chosen.
+pub fn State.thread_choices(s: State) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let n: u64 = 1
+    while n <= s.processors {
+        out.push(n)
+        n = if n < 4 { n + 1 } else { n + n / 2 }
+    }
+    out
+}
+
+pub fn State.dictionaries(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for d in DICTIONARIES { if d <= largest(s.plan.format) { out.push(d) } }
+    out
+}
+
+// ---- Work ----
+
+pub fn State.start(mut s: State, job: Job) {
+    let password = ""
+    let names: arc.Names = .Auto
+    if s.inside() {
+        let shelf = s.shelves[s.shelves.len() - 1]
+        if archive_of(job) == shelf.list.archive { password = shelf.password.clone(); names = shelf.names }
+    }
+    s.start_with(Order { job: job.clone(), password, names })
+}
+
+pub fn State.start_with(mut s: State, order: Order) {
+    if s.busy { return }
+    let o = order.clone()
+    o.total = s.total_of(o.job)
+    s.busy = true
+    s.stopping = false
+    s.task = describe(o.job)
+    s.done = 0
+    s.total = o.total
+    s.rate = ""
+    s.toast = ""
+    s.keep_offset()
+    s.wish(.Start { order: move o })
+}
+
+pub fn archive_of(j: Job) -> str {
+    match j {
+        .Open { archive, .. } | .Extract { archive, .. } | .Edit { archive, .. } | .Unpack { archive, .. } => archive.clone(),
+        .Test { archives } => if archives.len() == 1 { archives[0].clone() } else { "" },
+        _ => "",
+    }
+}
+
+/// Whether stopping it leaves something undone on the disk.
+priv fn writes(j: Job) -> bool { j is .Extract { .. } | .Edit { .. } | .Several { .. } | .Create { .. } }
+
+pub fn describe(j: Job) -> str {
+    match j {
+        .Open { archive, .. } => "Opening ${leaf(archive)}",
+        .Extract { archive, .. } => "Extracting ${leaf(archive)}",
+        .Edit { archive, .. } => "Changing ${leaf(archive)}",
+        .Several { parcels, .. } => "Extracting ${count(parcels.len(), "archive", "archives")}",
+        .Create { output, .. } => "Creating ${leaf(output)}",
+        .Test { archives } => if archives.len() == 1 { "Testing ${leaf(archives[0])}" } else { "Testing ${archives.len()} archives" },
+        .Unpack { entries, .. } => if entries.len() == 1 { "Unpacking ${leaf(entries[0])}" } else { "Unpacking ${entries.len()} items" },
+        .Sums { .. } => "Calculating checksums",
+    }
+}
+
+/// What the job will unpack, by the list on the screen.
+priv fn State.total_of(s: State, j: Job) -> u64 {
+    if !s.inside() || archive_of(j) != s.shelves[s.shelves.len() - 1].list.archive { return 0 }
+    let only: Vec<str> = match j { .Extract { only, .. } => only.clone(), .Unpack { entries, .. } => entries.clone(), .Test { .. } => [], _ => { return 0 } }
+    let n: u64 = 0
+    for t in s.shelves[s.shelves.len() - 1].list.things {
+        if t.folder || t.size == arc.NONE { continue }
+        if only.is_empty() || only.any({ o => t.name == o || t.name.starts_with("$o/") }) { n += t.size }
+    }
+    n
+}
+
+/// A question about a job that failed, if an answer can help.
+priv fn question(o: Order, why: str) -> Dialog {
+    if why.ends_with("a password is needed") { return .Password { order: o.clone(), wrong: false } }
+    if why.ends_with("wrong password") { return .Password { order: o.clone(), wrong: true } }
+    let adds = match o.job { .Edit { change, .. } => change is .Add { .. }, _ => false }
+    if why.ends_with(" exists already") && (o.job is .Extract { .. } || adds) { return .Exists { order: o.clone(), name: why[0..why.len() - 15].clone() } }
+    if why.ends_with("the size limit allows") && o.job is .Extract { .. } | .Unpack { .. } { return .TooLarge { order: o.clone() } }
+    .None
+}
+
+pub fn State.ask(mut s: State, d: Dialog) {
+    s.dialog = d.clone()
+    s.menu = .None
+    s.typing = false
+    s.plain = false
+    if s.dialog is .Password { .. } { s.secret = ""; s.wish(.Focus { field: SECRET }) }
+    if s.dialog is .Rename { .. } | .NewFolder | .Add { .. } { s.wish(.Focus { field: TEXT_FIELD }) }
+}
+
+priv fn State.ended(mut s: State) {
+    s.busy = false
+    s.stopping = false
+    s.keep_offset()
+    // The job may have written into the folder on the screen.
+    s.wish(.Read)
+}
+
+/// A job of the small window is over; the next one follows.
+priv fn State.next_quick(mut s: State, name: str, text: str, good: bool) {
+    s.results.push((name.clone(), text.clone(), good))
+    if s.queue.is_empty() {
+        let silent = s.quick_title is "Extracting" | "Creating Archive"
+        if silent && s.results.all({ r => r.2 }) { s.wish(.Quit) }
+        return
+    }
+    let o = s.queue[0].clone()
+    let _ = s.queue.remove(0) catch { _ => o.clone() }
+    // Archives that are extracted together often share a password.
+    if o.password.is_empty() { o.password = s.secret.clone() }
+    s.start_with(o)
+}
+
+pub fn State.answer(mut s: State, a: Answer) {
+    match a {
+        .Folder { folder, rows, problem } => {
+            if folder != s.folder { return }
+            s.items = rows.clone()
+            s.problem = problem.clone()
+            if !s.inside() {
+                // Reading again keeps what is selected.
+                if s.wanted.is_empty() && s.single() is .Some(i) { s.wanted = s.rows[i].path.clone() }
+                s.wish(.Arrange)
+            }
+        },
+        .Update { news } => s.news = news.clone(),
+        .Parcel { archive, dest, done, too_large, result } => {
+            for i in 0..s.parcels.len() {
+                if s.parcels[i].archive == archive { s.parcels[i] = Parcel { archive: archive.clone(), dest: dest.clone(), done, too_large, result: result.clone() } }
+            }
+        },
+        .Opened { order, list } => {
+            s.ended()
+            let shelf = Shelf { list: list.clone(), password: order.password.clone(), names: order.names }
+            if order.job is .Open { archive: _, entry } { shelf.entry = entry.clone() }
+            if shelf.entry.is_empty() {
+                if s.inside() && s.shelves[s.shelves.len() - 1].list.archive == list.archive {
+                    // The same one again, for example with other names.
+                    let old = s.shelves[s.shelves.len() - 1]
+                    shelf.entry = old.entry.clone()
+                    let _ = s.shelves.pop() catch { _ => shelf.clone() }
+                } else {
+                    s.leave(0)
+                    s.wanted = ""
+                }
+            }
+            s.shelves.push(shelf)
+            s.filter.set("")
+            s.offset = 0.0
+            s.say("Opened ${leaf(list.archive)}: ${count(files_in(list), "file", "files")}")
+            if !list.warnings.is_empty() { s.ask(.Notes { title: "About This Archive", lines: list.warnings.clone() }) }
+            s.wish(.Arrange)
+        },
+        .Summed { rows } => { s.ended(); s.quick_title = "Checksums"; s.ask(.Sums { rows: rows.clone() }) },
+        .Unpacked { order, files } => {
+            s.ended()
+            if order.job is .Unpack { archive, entries, with, .. } {
+                if with is .Drag { s.wish(.Drag { files: files.clone() }); return }
+                if files.is_empty() { s.complain("nothing was unpacked"); return }
+                let o = Opened {
+                    archive: archive.clone(), password: order.password.clone(), names: order.names, entry: entries[0].clone(), file: files[0].clone(),
+                    can_change: s.can_change(), saved: (0, 0), seen: (0, 0), shown: with is .Inside,
+                }
+                s.opened.push(o)
+                if with is .Inside { s.start_with(Order { job: .Open { archive: files[0].clone(), entry: entries[0].clone() }, password: order.password.clone() }) } else {
+                    s.wish(.Launch { path: files[0].clone(), with })
+                    if s.can_change() { s.say("Changes that you save in the program can go back to the archive") }
+                }
+            }
+        },
+        .Done { order, text, notes, list } => {
+            s.ended()
+            let whose = archive_of(order.job)
+            if !order.password.is_empty() { for i in 0..s.shelves.len() { if s.shelves[i].list.archive == whose { s.shelves[i].password = order.password.clone() } } }
+            if list is .Some(l) {
+                for i in 0..s.shelves.len() { if s.shelves[i].list.archive == whose { s.shelves[i].list = l.clone() } }
+                if s.inside() && s.single() is .Some(i) { s.wanted = s.rows[i].path.clone() }
+                s.wish(.Arrange)
+            }
+            if s.saving is .Some(i) {
+                s.saving = .None
+                if i < s.opened.len() { s.opened[i].saved = s.opened[i].seen; s.opened[i].changed = false; s.opened[i].password = order.password.clone() }
+            }
+            s.say(text)
+            if s.quick {
+                if !order.password.is_empty() { s.secret = order.password.clone() }
+                let full = text.clone()
+                for n in notes { full.push("\n"); full.push(n) }
+                let name = match order.job { .Create { output, .. } => leaf(output), _ => leaf(archive_of(order.job)) }
+                s.next_quick(name, full, notes.is_empty())
+                return
+            }
+            if order.job is .Several { .. } {
+                let left = s.parcels.filter({ p => !p.done }).len()
+                if left == 0 { s.say("Extracted ${count(s.parcels.len(), "archive", "archives")}") } else { s.complain("$left of ${s.parcels.len()} archives were not extracted") }
+            }
+            if !notes.is_empty() { s.ask(.Notes { title: "Not Everything Went Well", lines: notes.clone() }) }
+            if s.after_quit { s.leave_window(); return }
+            if order.job is .Create { output, .. } {
+                if notes.is_empty() {
+                    s.start_with(Order { job: .Open { archive: output.clone(), entry: "" }, password: order.password.clone() })
+                }
+                s.inputs.clear()
+                s.secret = ""
+            }
+        },
+        .Failed { order, why } => {
+            s.ended()
+            let was = s.saving
+            let q = question(order, why)
+            if !(q is .None) { s.ask(q); return }
+            s.saving = .None
+            if order.job is .Open { archive, entry } { if !entry.is_empty() { s.forget_copy(archive) } }
+            if s.quick {
+                if why == "cancelled" { s.queue.clear() }
+                s.next_quick(leaf(archive_of(order.job)), sentence(why), false)
+                return
+            }
+            if !(was is .None) { s.ask(.Notes { title: "The File Was Not Saved", lines: [why.clone()] }) }
+            s.complain(why)
+            if s.after_quit { s.leave_window() }
+        },
+    }
+}
+
+pub fn files_in(l: Listing) -> u64 { l.things.filter({ t => !t.folder }).len() }
+
+priv fn State.forget_copy(mut s: State, file: str) {
+    for i in 0..s.opened.len() {
+        if s.opened[i].file == file { s.opened[i].shown = false; s.opened[i].can_change = false; break }
+    }
+}
+
+/// Goes out of the archives above `keep`. Their copies are looked at once more, and asked about when they have changed.
+pub fn State.leave(mut s: State, keep: u64) {
+    while s.shelves.len() > keep {
+        let top = s.shelves[s.shelves.len() - 1].clone()
+        for i in 0..s.opened.len() { if s.opened[i].file == top.list.archive { s.opened[i].shown = false } }
+        s.wanted = if s.shelves.len() == 1 { top.list.archive.clone() } else { top.entry.clone() }
+        s.shelves.truncate(s.shelves.len() - 1)
+    }
+    s.filter.set("")
+    s.wish(.Arrange)
+}
+
+/// The window should close: is there something to lose?
+priv fn State.leave_window(mut s: State) {
+    s.after_quit = false
+    if s.busy || s.opened.any({ o => o.changed && o.can_change }) { s.ask(.Leaving) } else { s.wish(.Quit) }
+}
+
+// ---- What the user does ----
+
+priv fn State.folder_shown(s: State) -> str { if s.inside() { s.shelves[s.shelves.len() - 1].folder.clone() } else { s.folder.clone() } }
+
+/// The archive that lies on the disk, which is the outermost one.
+pub fn State.outermost(s: State) -> str { if s.inside() { s.shelves[0].list.archive.clone() } else { "" } }
+
+pub fn State.browse(mut s: State, folder: str) {
+    s.leave(0)
+    s.wanted = ""
+    if s.folder != folder {
+        s.folder = folder.clone()
+        s.items.clear()
+        s.offset = 0.0
+    }
+    s.problem = ""
+    s.wish(.Read)
+    s.wish(.Arrange)
+}
+
+pub fn State.open_archive(mut s: State, path: str) {
+    let first = if arc.part_of(path) is .Some((whole, _)) { "$whole.001" } else { path.clone() }
+    s.start_with(Order { job: .Open { archive: first, entry: "" } })
+}
+
+/// Files that were dropped on the window or pasted.
+pub fn State.receive(mut s: State, paths: Vec<str>) {
+    if paths.is_empty() || s.busy || !(s.dialog is .None | .Create | .Several { .. }) { return }
+    if s.dialog is .Create { s.add_inputs(paths); return }
+    let archives = paths.all({ p => is_archive(leaf(p)) })
+    if s.dialog is .Several { .. } { if archives { s.add_parcels(paths) }; return }
+    if archives && !(s.can_change() && paths.len() > 1) {
+        if paths.len() == 1 { s.open_archive(paths[0]) } else { s.several(paths) }
+    } else if s.can_change() { s.offer(paths, .Fail) } else { s.pack(paths) }
+}
+
+pub fn State.add_inputs(mut s: State, paths: Vec<str>) {
+    for p in paths { if !s.inputs.any({ i => i == p }) { s.inputs.push(p.clone()) } }
+    s.one_file = false
+    s.wish(.Save)
+}
+
+pub fn State.pack(mut s: State, paths: Vec<str>) {
+    s.inputs.clear()
+    s.add_inputs(paths)
+    s.secret = ""
+    s.ask(.Create)
+}
+
+pub fn State.add_parcels(mut s: State, paths: Vec<str>) {
+    for p in paths {
+        let first = if arc.part_of(p) is .Some((whole, _)) { "$whole.001" } else { p.clone() }
+        if !s.parcels.any({ q => q.archive == first }) { s.parcels.push(Parcel { archive: first }) }
+    }
+}
+
+pub fn State.several(mut s: State, paths: Vec<str>) {
+    s.parcels.clear()
+    s.add_parcels(paths)
+    s.secret = ""
+    s.ask(.Several { password: false })
+}
+
+/// Asks where in the open archive the files belong.
+pub fn State.offer(mut s: State, inputs: Vec<str>, mode: arc.AddMode) {
+    if inputs.is_empty() { return }
+    let here = s.folder_shown()
+    let folder = match s.single() {
+        .Some(i) => if s.rows[i].folder { s.rows[i].path.clone() } else { above(s.rows[i].path) },
+        .None => here.clone(),
+    }
+    // The folder itself may be on the screen, or the one that it lies in.
+    if mode is .Update { folder = if leaf(here) == leaf(inputs[0]) { above(here) } else { here } }
+    s.text.set(folder)
+    s.ask(.Add { inputs: inputs.clone(), mode })
+}
+
+priv fn State.extract(mut s: State, into: Into, only: Vec<str>, dest: str) {
+    let archive: str = if s.inside() { s.shelves[s.shelves.len() - 1].list.archive.clone() } else {
+        let some = s.archives()
+        if some.is_empty() { return }
+        if some.len() > 1 { s.several(some); return }
+        some[0].clone()
+    }
+    let base = if !dest.is_empty() { dest.clone() } else { above(if s.inside() { s.outermost() } else { archive }) }
+    s.start(.Extract { archive, into, dest: base, only: only.clone(), existing: .Fail, unlimited: false })
+}
+
+/// The selected archives on the disk.
+pub fn State.archives(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.inside() { return out }
+    for i in s.chosen() { if !s.rows[i].folder && is_archive(s.rows[i].name) { out.push(s.rows[i].path.clone()) } }
+    out
+}
+
+/// Whether the selection is of files and folders that can be changed, not of drives.
+pub fn State.own(s: State) -> bool { !s.inside() && s.marks > 0 && s.chosen().all({ i => !s.rows[i].fixed }) }
+
+pub fn State.can(s: State, a: Act) -> bool {
+    let idle = !s.busy
+    let file = match s.single() { .Some(i) => !s.rows[i].folder, .None => false }
+    match a {
+        .Open | .Enter => s.marks == 1 && idle,
+        .OpenInside | .OpenWith | .Edit | .Program => file && idle,
+        .OpenArchive | .Create | .Several => idle,
+        .CloseArchive => s.inside() && idle,
+        .Up => idle && (s.inside() || !s.folder.is_empty()),
+        .ExtractTo | .ExtractHere | .ExtractFolder | .ExtractSmart | .Test => idle && (s.inside() || !s.archives().is_empty()),
+        .ExtractSelected => idle && s.inside() && s.marks > 0,
+        .Rename => idle && s.marks == 1 && (s.can_change() || s.own()),
+        .Delete => idle && s.marks > 0 && (s.can_change() || s.own()),
+        .AddFiles | .AddFolder | .Update => idle && s.can_change(),
+        .NewFolder => idle && !s.inside() && !s.folder.is_empty(),
+        .Sums | .Copy => idle && s.own(),
+        .Reveal => s.inside() || !s.folder.is_empty(),
+        .Names => idle && s.inside() && s.shelves[s.shelves.len() - 1].list.format == "ZIP",
+        .Flat => s.inside(),
+        .Stop => s.busy && !s.stopping,
+        _ => true,
+    }
+}
+
+priv fn State.unpack(mut s: State, entry: str, with: With) {
+    s.start(.Unpack { archive: s.shelves[s.shelves.len() - 1].list.archive.clone(), entries: [entry.clone()], with, unlimited: false })
+}
+
+pub fn State.act(mut s: State, a: Act) {
+    s.menu = .None
+    if !s.can(a) { return }
+    let single = s.single()
+    match a {
+        .Open | .Enter => {
+            let .Some(i) = single else { return }
+            let r = s.rows[i].clone()
+            if r.folder {
+                if s.inside() {
+                    s.shelves[s.shelves.len() - 1].folder = r.path.clone()
+                    s.filter.set("")
+                    s.wish(.Arrange)
+                } else { s.filter.set(""); s.browse(r.path) }
+            } else if is_archive(r.name) { s.act(.OpenInside) } else if is_risky(r.name) && s.inside() { s.ask(.Risky { path: r.path.clone(), disk: false }) } else { s.launch(r.path, .Default) }
+        },
+        .Program => { let .Some(i) = single else { return }; let p = s.rows[i].path.clone(); s.launch(p, .Default) },
+        .OpenInside => {
+            let .Some(i) = single else { return }
+            let p = s.rows[i].path.clone()
+            if s.inside() { s.unpack(p, .Inside) } else { s.open_archive(p) }
+        },
+        .OpenWith => { let .Some(i) = single else { return }; let p = s.rows[i].path.clone(); s.launch(p, .Choose) },
+        .Edit => { let .Some(i) = single else { return }; let p = s.rows[i].path.clone(); s.launch(p, .Editor) },
+        .OpenArchive => s.wish(.Choose { pick: .Archives, title: "Open Archive", folder: s.folder.clone(), then: .Open }),
+        .CloseArchive => s.leave(0),
+        .Create => if s.own() { let p = s.chosen_paths(); s.pack(p) } else { s.pack([]) },
+        .Several => { let p = s.archives(); s.several(p) },
+        .Up => s.up(),
+        .Refresh => s.wish(.Read),
+        .TypePath => { s.place.set(if s.inside() { s.outermost() } else { s.folder.clone() }); s.place.select_all(); s.typing = true; s.wish(.Focus { field: PATH }) },
+        .Find => s.wish(.Focus { field: FILTER }),
+        .ExtractTo => {
+            if s.archives().len() > 1 { s.extract(.Here, [], ""); return }
+            s.wish(.Choose { pick: .Folder, title: "Extract To", folder: if s.inside() { above(s.outermost()) } else { s.folder.clone() }, then: .ExtractAll })
+        },
+        .ExtractSelected => s.wish(.Choose { pick: .Folder, title: "Extract Selected To", folder: above(s.outermost()), then: .ExtractSelected }),
+        .ExtractHere => s.extract(.Here, [], ""),
+        .ExtractFolder => s.extract(.Folder, [], ""),
+        .ExtractSmart => s.extract(.Smart, [], ""),
+        .Test => { let list: Vec<str> = if s.inside() { [s.shelves[s.shelves.len() - 1].list.archive.clone()] } else { s.archives() }; s.start(.Test { archives: list }) },
+        .Rename => {
+            let .Some(i) = single else { return }
+            let r = s.rows[i].clone()
+            s.text.set(if s.inside() { r.path.clone() } else { r.name.clone() })
+            // The name without its extension is what people change.
+            let from = if s.inside() { r.path.len() - leaf(r.path).len() } else { 0 }
+            let e = arc.extension(r.name)
+            s.text.select(from, s.text.value.len() - if r.folder || e.is_empty() { 0 } else { e.len() + 1 })
+            s.ask(.Rename { path: r.path.clone(), disk: !s.inside() })
+        },
+        .Delete => { let p = s.chosen_paths(); let disk = !s.inside(); s.ask(.Delete { paths: p, disk }) },
+        .AddFiles => s.wish(.Choose { pick: .Files, title: "Add Files", folder: "", then: .AddFiles }),
+        .AddFolder => s.wish(.Choose { pick: .Folder, title: "Add Folder", folder: "", then: .AddFiles }),
+        .Update => s.wish(.Choose { pick: .Folder, title: "Update from Folder", folder: "", then: .UpdateFrom }),
+        .NewFolder => { s.text.set("New folder"); s.text.select_all(); s.ask(.NewFolder) },
+        .Sums => s.start(.Sums { paths: s.chosen_paths() }),
+        .Reveal => {
+            let p = if s.inside() { s.outermost() } else if s.marks > 0 { let c = s.chosen(); s.rows[c[0]].path.clone() } else { s.folder.clone() }
+            s.wish(.Reveal { path: p })
+        },
+        .Copy => { s.wish(.CopyFiles { paths: s.chosen_paths() }); s.say("Copied ${count(s.marks, "item", "items")}") },
+        .Paste => s.wish(.PasteFiles),
+        .All => { for i in 0..s.rows.len() { s.mark(i, true) } },
+        .Nothing => s.unmark(),
+        .Flat => { s.flat = !s.flat; s.wish(.Arrange) },
+        .Hidden => { s.hidden = !s.hidden; s.wish(.Read); s.wish(.Save) },
+        .Info => { s.info = !s.info; s.wish(.Save) },
+        .Names => s.ask(.Names),
+        .Settings => { s.program.set(s.editor); s.ask(.Settings) },
+        .About => s.ask(.About),
+        .Stop => { s.stopping = true; s.queue.clear(); s.wish(.Stop) },
+        .Project => s.wish(.Web { address: PROJECT }),
+    }
+}
+
+priv fn State.launch(mut s: State, path: str, with: With) {
+    if s.inside() { s.unpack(path, with) } else { s.wish(.Launch { path: path.clone(), with }) }
+}
+
+pub fn State.up(mut s: State) {
+    if !s.inside() {
+        if s.folder.is_empty() { return }
+        let from = s.folder.clone()
+        let to = above(from)
+        s.browse(to)
+        s.wanted = from
+        return
+    }
+    let n = s.shelves.len() - 1
+    let folder = s.shelves[n].folder.clone()
+    if folder.is_empty() {
+        let archive = s.outermost()
+        s.leave(n)
+        // An archive that was opened from elsewhere leads to the folder that it lies in.
+        if n == 0 && above(archive) != s.folder { s.browse(above(archive)); s.wanted = archive }
+    } else {
+        s.shelves[n].folder = above(folder)
+        s.wanted = folder
+        s.wish(.Arrange)
+    }
+}
+
+/// Files that the user chose in a dialog of Windows.
+pub fn State.chose(mut s: State, then: Then, paths: Vec<str>) {
+    if paths.is_empty() { return }
+    match then {
+        .Open => if paths.len() == 1 { s.open_archive(paths[0]) } else { s.several(paths) },
+        .Pack | .PackMore => s.add_inputs(paths),
+        .AddFiles => s.offer(paths, .Fail),
+        .UpdateFrom => s.offer(paths, .Update),
+        .ExtractAll => s.extract(.Here, [], paths[0]),
+        .ExtractSelected => { let only = s.chosen_paths(); s.extract(.Here, only, paths[0]) },
+        .Several => s.add_parcels(paths),
+        .SeveralInto => s.parcels_into = paths[0].clone(),
+        .Rar => { s.rar = paths[0].clone(); s.wish(.Save) },
+        .Editor => { s.program.set(paths[0]); s.editor = paths[0].clone(); s.wish(.Save) },
+        .Output => {
+            let output = paths[0].clone()
+            let end = ".${ending(s.plan.format)}"
+            // Windows adds only the last part of an ending such as .tar.gz.
+            if !std.text.ascii_lower_str(output).ends_with(end) { output = "$output$end" }
+            s.dialog = .None
+            s.start_with(Order { job: .Create { inputs: s.inputs.clone(), output, plan: s.plan, replace: true }, password: if s.plan.format is .Zip | .SevenZip | .Rar { s.secret.clone() } else { "" } })
+        },
+    }
+}
+
+/// What a new archive would be called, and where it would be.
+pub fn place_for(inputs: Vec<str>) -> (str, str) {
+    if inputs.is_empty() { return ("", "Archive") }
+    let folder = above(inputs[0])
+    let name = if inputs.len() == 1 { leaf(inputs[0]) } else { leaf(folder) }
+    (folder, if name.is_empty() || name.ends_with(":") { "Archive" } else { name })
+}
+
+priv fn State.accept(mut s: State, other: u64) {
+    let d = s.dialog.clone()
+    match d {
+        .Sums { rows } if other == 3 => {
+            let text = ""
+            for r in rows { text.push(if r.problem.is_empty() { "${r.sha}  ${r.crc}  ${r.path}\r\n" } else { "${r.path}: ${r.problem}\r\n" }) }
+            s.wish(.CopyText { text })
+        },
+        .None | .About | .Settings | .Sums { .. } | .Notes { .. } => s.dialog = .None,
+        .Create => {
+            if s.inputs.is_empty() || s.busy { return }
+            let (folder, name) = place_for(s.inputs)
+            let e = arc.extension(name)
+            if s.one_file && !is_single(s.plan.format) && !e.is_empty() { name = name[0..name.len() - e.len() - 1].clone() }
+            s.wish(.Choose { pick: .Save { name: "$name.${ending(s.plan.format)}", extension: arc.extension("a.${ending(s.plan.format)}") }, title: "Create Archive", folder, then: .Output })
+        },
+        .Several { .. } => {
+            let left = s.parcels.filter({ p => !p.done && (other == 0 || p.too_large) })
+            if left.is_empty() { return }
+            s.start_with(Order { job: .Several { parcels: left, dest: s.parcels_into.clone(), unlimited: other == 1 }, password: s.secret.clone() })
+        },
+        .Password { order, .. } => {
+            if s.secret.is_empty() { return }
+            let o = order.clone()
+            o.password = s.secret.clone()
+            s.dialog = .None
+            s.start_with(o)
+        },
+        .Exists { order, .. } => {
+            let o = order.clone()
+            match order.job {
+                .Extract { archive, into, dest, only, unlimited, .. } => {
+                    let existing: arc.Existing = match other { 1 => .KeepBoth, 2 => .Skip, _ => .Replace }
+                    o.job = .Extract { archive: archive.clone(), into, dest: dest.clone(), only: only.clone(), existing, unlimited }
+                },
+                .Edit { archive, change, level } => {
+                    if change is .Add { inputs, folder, .. } {
+                        o.job = .Edit { archive: archive.clone(), change: .Add { inputs: inputs.clone(), folder: folder.clone(), mode: if other == 1 { .Update } else { .Replace } }, level }
+                    }
+                },
+                _ => {},
+            }
+            s.dialog = .None
+            s.start_with(o)
+        },
+        .TooLarge { order } => {
+            let o = order.clone()
+            match order.job {
+                // The first run looked for files that exist, so whatever is there now is its own.
+                .Extract { archive, into, dest, only, existing, .. } => o.job = .Extract { archive: archive.clone(), into, dest: dest.clone(), only: only.clone(), existing: if existing is .Fail { .Replace } else { existing }, unlimited: true },
+                .Unpack { archive, entries, with, .. } => o.job = .Unpack { archive: archive.clone(), entries: entries.clone(), with, unlimited: true },
+                _ => {},
+            }
+            s.dialog = .None
+            s.start_with(o)
+        },
+        .Rename { path, disk } => {
+            let to = s.text.value.trim()
+            if to.is_empty() || (disk && !name_problem(to).is_empty()) { return }
+            s.dialog = .None
+            if disk {
+                let target = joined(above(path), to)
+                if target != path { s.wish(.Move { from: path.clone(), to: target.clone() }); s.wanted = target }
+            } else if to != path {
+                s.start(.Edit { archive: s.shelves[s.shelves.len() - 1].list.archive.clone(), change: .Rename { from: path.clone(), to: to.clone() }, level: .Normal })
+            }
+        },
+        .NewFolder => {
+            let name = s.text.value.trim()
+            if !name_problem(name).is_empty() { return }
+            s.dialog = .None
+            s.wish(.NewFolder { path: joined(s.folder, name) })
+        },
+        .Delete { paths, disk } => {
+            s.dialog = .None
+            if disk { s.wish(.Recycle { paths: paths.clone() }) } else { s.start(.Edit { archive: s.shelves[s.shelves.len() - 1].list.archive.clone(), change: .Delete { names: paths.clone() }, level: .Normal }) }
+        },
+        .Add { inputs, mode } => {
+            if other == 1 { s.pack(inputs); return }
+            s.dialog = .None
+            s.start(.Edit { archive: s.shelves[s.shelves.len() - 1].list.archive.clone(), change: .Add { inputs: inputs.clone(), folder: s.text.value.trim().replace("\\", "/"), mode }, level: s.plan.level })
+        },
+        .Risky { path, .. } => { s.dialog = .None; s.launch(path, .Default) },
+        .Names => s.dialog = .None,
+        .SaveBack { at } => {
+            s.dialog = .None
+            if at >= s.opened.len() { return }
+            if other == 1 { s.opened[at].saved = s.opened[at].seen; s.opened[at].changed = false; return }
+            if other == 2 { s.opened[at].always = true }
+            s.save_back(at)
+        },
+        .Leaving => {
+            s.dialog = .None
+            if s.busy { s.after_quit = true; s.act(.Stop) } else { s.wish(.Quit) }
+        },
+    }
+}
+
+pub fn State.save_back(mut s: State, at: u64) {
+    if s.busy { return }
+    let o = s.opened[at].clone()
+    s.saving = .Some(at)
+    s.start_with(Order { job: .Edit { archive: o.archive.clone(), change: .Replace { name: o.entry.clone(), input: o.file.clone() }, level: .Normal }, password: o.password.clone(), names: o.names })
+}
+
+priv fn State.toggle(mut s: State, w: Switch) {
+    match w {
+        .Dark => s.dark = true,
+        .Light => s.dark = false,
+        .InMenu => { s.wish(.Menu { on: !s.in_menu }); return },
+        .InTypes => { s.wish(.Types { on: !s.in_types }); return },
+        .Updates => s.updates = !s.updates,
+        .Verify => s.plan.verify = !s.plan.verify,
+        .Recycle => { s.plan.recycle = !s.plan.recycle; return },
+        .Solid => s.plan.solid = !s.plan.solid,
+        .More => { s.more = !s.more; return },
+        .Plain => { s.plain = !s.plain; return },
+        .Beside => { s.parcels_into = ""; return },
+        .Elsewhere => { s.wish(.Choose { pick: .Folder, title: "Extract To", folder: s.folder.clone(), then: .SeveralInto }); return },
+        .CheckUpdate => { s.wish(.Update { asked: true }); return },
+        .Restart => { s.wish(.Restart); return },
+        .Page => { s.wish(.Web { address: "$PROJECT/releases" }); return },
+        .DefaultApps => { s.wish(.DefaultApps); return },
+        .FindEditor => { s.wish(.Choose { pick: .Program, title: "Text Editor", folder: "", then: .Editor }); return },
+        .FindRar => { s.wish(.Choose { pick: .Program, title: "Rar.exe of WinRAR", folder: "", then: .Rar }); return },
+        .Standard => s.plan = Plan {},
+        .Backup => s.plan = Plan { format: .SevenZip, level: .Maximum, dictionary: 64 },
+        .Mail => s.plan = Plan { level: .Maximum },
+        .Remember => { let p = s.plan; p.recycle = false; s.presets.push(p); s.say("Saved as a preset") },
+        .AddInputs => { s.wish(.Choose { pick: .Files, title: "Files to Pack", folder: s.folder.clone(), then: .Pack }); return },
+        .AddFolderInput => { s.wish(.Choose { pick: .Folder, title: "Folder to Pack", folder: s.folder.clone(), then: .Pack }); return },
+        .AddParcels => { s.wish(.Choose { pick: .Archives, title: "Archives to Extract", folder: s.folder.clone(), then: .Several }); return },
+        .ClearInputs => { s.inputs.clear(); s.one_file = false; return },
+        .ClearParcels => { s.parcels.clear(); return },
+    }
+    s.wish(.Save)
+}
+
+priv fn State.choice(mut s: State, m: Menu, at: u64) {
+    s.menu = .None
+    match m {
+        .Format => { let all = s.formats(); if at < all.len() { s.plan.format = all[at] } },
+        .Dictionary => { let all = s.dictionaries(); if at < all.len() { s.plan.dictionary = all[at] } },
+        .Threads => { let all = s.thread_choices(); if at < all.len() { s.plan.threads = all[at] } },
+        .Part => { if at < 6 { s.plan.part = PARTS[at].1 } },
+        .Names => {
+            if at >= 12 || !s.inside() { return }
+            let shelf = s.shelves[s.shelves.len() - 1].clone()
+            s.dialog = .None
+            s.start_with(Order { job: .Open { archive: shelf.list.archive.clone(), entry: "" }, password: shelf.password.clone(), names: arc.Names.parse(PAGES[at].1) ?? .Auto })
+            return
+        },
+        _ => { return },
+    }
+    s.wish(.Save)
+}
+
+pub fn State.update(mut s: State, msg: Msg) {
+    match msg {
+        .None | .Tick => {},
+        .Do { act } => s.act(act),
+        .Row { at, clicks, right, shift, ctrl, x, y } => {
+            s.menu = .None
+            if at >= s.rows.len() { return }
+            if right {
+                if !s.marked[at] { s.click(at, false, false) }
+                s.menu = .Row
+                s.menu_x = x; s.menu_y = y
+                return
+            }
+            if clicks >= 2 && !shift && !ctrl { s.press = .None; s.click(at, false, false); s.act(.Open); return }
+            // Pressing on a selection may be the start of dragging all of it.
+            if !(s.marked[at] && s.marks > 1 && !shift && !ctrl) { s.click(at, shift, ctrl) } else { s.cursor = at }
+            s.press = .Some((x, y))
+        },
+        .Moved { x, y } => {
+            let .Some((a, b)) = s.press else { return }
+            if (x - a) * (x - a) + (y - b) * (y - b) < 64.0 || s.busy || s.marks == 0 { return }
+            s.press = .None
+            if s.inside() { s.start(.Unpack { archive: s.shelves[s.shelves.len() - 1].list.archive.clone(), entries: s.chosen_paths(), with: .Drag, unlimited: false }) } else if s.own() { s.wish(.Drag { files: s.chosen_paths() }) }
+        },
+        .Released => { if s.press is .Some(_) { s.press = .None } },
+        .Blank { right, x, y } => {
+            s.unmark()
+            s.menu = if right { .Row } else { .None }
+            s.menu_x = x; s.menu_y = y
+        },
+        .Wheel { by } => { s.offset += by; s.keep_offset() },
+        .Slide { to } => { s.offset = to; s.keep_offset() },
+        .Go { step, shift } => {
+            if s.rows.is_empty() { return }
+            let last = s.rows.len() - 1
+            let page = std.num.max((s.room() / ROW).to_u64(), 2) - 1
+            let c = s.cursor
+            let to: u64 = if s.marks == 0 && step is .Down | .Up { c } else {
+                match step { .Up => if c > 0 { c - 1 } else { 0 }, .Down => c + 1, .PageUp => if c > page { c - page } else { 0 }, .PageDown => c + page, .First => 0, .Last => last }
+            }
+            s.click(std.num.min(to, last), shift, false)
+            s.show_cursor()
+        },
+        .Crumb { shelf, path } => {
+            s.menu = .None
+            if s.busy { return }
+            if shelf == arc.NONE { s.browse(path); return }
+            s.leave(shelf + 1)
+            if shelf < s.shelves.len() { s.shelves[shelf].folder = path.clone() }
+            s.filter.set("")
+            s.wish(.Arrange)
+        },
+        .Sort { by } => {
+            if s.column == by { s.reverse = !s.reverse } else { s.column = by; s.reverse = by is .Size | .Packed | .Modified }
+            s.wish(.Arrange)
+        },
+        .Field { field, change } => {
+            match field {
+                FILTER => { let _ = s.filter.apply_change(change); s.wish(.Arrange) },
+                PATH => { let _ = s.place.apply_change(change); },
+                EDITOR => { let _ = s.program.apply_change(change); s.editor = s.program.value.trim(); s.wish(.Save) },
+                _ => { let _ = s.text.apply_change(change); },
+            }
+        },
+        .Secret { add, back } => {
+            if back {
+                let n = s.secret.len()
+                // One character can be several bytes.
+                while n > 0 { n -= 1; if s.secret.byte(n) & 0xc0 != 0x80 { break } }
+                s.secret = s.secret[0..n].clone()
+            } else { s.secret.push(add) }
+        },
+        .Paste => s.wish(.PasteSecret),
+        .Show { menu, x, y } => { s.menu = if s.menu == menu { .None } else { menu }; s.menu_x = x; s.menu_y = y },
+        .Choice { menu, at } => s.choice(menu, at),
+        .Level { at } => { if at < 4 { s.plan.level = LEVELS[at] }; s.wish(.Save) },
+        .Mode { at } => { if s.dialog is .Add { inputs, .. } { let i = inputs.clone(); if at < 5 { s.dialog = .Add { inputs: i, mode: MODES[at] } } } },
+        .Set { what } => s.toggle(what),
+        .Remove { at } => {
+            if s.dialog is .Create && at < s.inputs.len() { let _ = s.inputs.remove(at) catch { _ => "" }; s.one_file = false; s.wish(.Save) }
+            if s.dialog is .Several { .. } && at < s.parcels.len() { let _ = s.parcels.remove(at) catch { _ => Parcel { archive: "" } } }
+        },
+        .Preset { at, remove } => {
+            if at >= s.presets.len() { return }
+            if remove { let _ = s.presets.remove(at) catch { _ => Plan {} } } else { s.plan = s.presets[at] }
+            s.wish(.Save)
+        },
+        .Accept => { if s.typing { s.typing = false; s.go_to(s.place.value.trim()) } else { s.accept(0) } },
+        .Other { at } => s.accept(at),
+        .Close => {
+            if !(s.menu is .None) { s.menu = .None; return }
+            if s.typing { s.typing = false; return }
+            if s.dialog is .None {
+                if !s.filter.value.is_empty() { s.filter.set(""); s.wish(.Arrange) } else { s.unmark() }
+                return
+            }
+            if s.dialog is .Several { .. } && s.busy { return }
+            // Saying no to a question about a job gives the job up.
+            let asked = s.dialog is .Password { .. } | .Exists { .. } | .TooLarge { .. }
+            if s.dialog is .Password { order, .. } { if order.job is .Open { archive, entry } { if !entry.is_empty() { let a = archive.clone(); s.forget_copy(a) } } }
+            if s.dialog is .SaveBack { at } { if at < s.opened.len() { s.opened[at].saved = s.opened[at].seen; s.opened[at].changed = false } }
+            let over = s.quick && s.dialog is .Sums { .. }
+            s.dialog = .None
+            if over { s.wish(.Quit) }
+            if asked {
+                s.saving = .None
+                if s.quick { s.queue.clear(); s.next_quick("", "Cancelled", false) } else { s.complain("cancelled") }
+            }
+        },
+        .Sized { w, h } => { s.width = w; s.height = h; s.keep_offset() },
+        .Shut => {
+            if s.scene { s.wish(.Quit); return }
+            if s.quick && s.busy { s.after_quit = true; s.act(.Stop); return }
+            s.leave_window()
+        },
+    }
+}
+
+/// A path that was typed: a folder is shown, an archive opened.
+priv fn State.go_to(mut s: State, path: str) {
+    let p = path.replace("/", "\\").replace("\"", "")
+    if p.is_empty() { s.browse(""); return }
+    if p.len() == 2 && p.ends_with(":") { p = "$p\\" }
+    while p.len() > 3 && p.ends_with("\\") { p = p[0..p.len() - 1].clone() }
+    if is_archive(leaf(p)) { s.open_archive(p) } else { s.browse(p) }
+}

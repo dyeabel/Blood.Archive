@@ -1,0 +1,56 @@
+/// What all writers share: the options, the files to pack, and how much work fits in memory.
+namespace arc
+
+@derive(Copy, Eq, Show)
+pub enum Level { Store, Fast, Normal, Maximum }
+
+pub struct PackOptions {
+    pub level: Level = .Normal
+    pub password: Option<str> = .None
+    /// 0 takes every processor.
+    pub threads: u64 = 0
+    /// LZMA2, XZ and Zstandard.
+    pub dictionary: Option<u64> = .None
+    /// 7z: files are packed together.
+    pub solid: bool = true
+}
+
+pub struct Item {
+    pub path: str
+    pub name: str
+    pub folder: bool
+    pub size: u64
+    pub modified: std.time.Timestamp
+    /// Edits: the entry of the old archive that the data comes from, instead of a file.
+    pub old: Option<u64> = .None
+    /// Edits: the attributes of the entry whose place it takes.
+    pub attributes: Option<u32> = .None
+}
+
+/// Memory that jobs with a large dictionary may use together.
+priv const MEMORY: u64 = 3_221_225_472
+
+/// How many jobs run side by side.
+pub fn PackOptions.jobs(o: PackOptions) -> u64 needs { std.tasks.Tasks } {
+    let most = std.num.max(std.tasks.Tasks.width(), 1)
+    if o.threads == 0 { most } else { std.num.min(most, o.threads) }
+}
+
+/// The dictionary that is worth it for `size` bytes, a power of two.
+pub fn PackOptions.dict(o: PackOptions, size: u64) -> u64 {
+    let most: u64 = o.dictionary ?? match o.level { .Store => 65_536, .Fast => 1_048_576, .Normal => 8_388_608, .Maximum => 67_108_864 }
+    let d: u64 = 65_536
+    while d < most && d < size && d < 1_073_741_824 { d *= 2 }
+    d
+}
+
+/// What one LZMA job reads and packs, and how many of them run at once. Matches do not reach out of a job.
+pub fn PackOptions.lzma_jobs(o: PackOptions, dict: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let size = std.num.max(dict, 8_388_608)
+    // The data, the places of all its positions, and the result.
+    (size, std.num.max(1, std.num.min(o.jobs(), MEMORY / (size * 6))))
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Failed } {
+    std.sys.Random.bytes(n) catch { _ => fail Failed { message: "the system gives no random numbers" } }
+}

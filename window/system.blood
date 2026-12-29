@@ -1,0 +1,535 @@
+/// What the window needs from Windows beyond files: dialogs, the Recycle Bin, dragging, the registry.
+namespace arcwin
+
+shareable extern service Win {
+    // Memory that Windows can keep an address of
+    fn take(flags: u32, len: u64) -> u64 = "LocalAlloc"
+    fn give_back(at: u64) -> u64 = "LocalFree"
+    fn poke(to: u64, @ptr from: [u8], len: u64) = "RtlMoveMemory"
+    fn peek(@ptr mut to: [u8], from: u64, len: u64) = "RtlMoveMemory"
+    // Programs and files
+    fn last_error() -> u32 = "GetLastError"
+    fn process() -> u32 = "GetCurrentProcessId"
+    fn own_path(module: u64, @ptr mut to: [u16], room: u32) -> u32 = "GetModuleFileNameW"
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn drives() -> u32 = "GetLogicalDrives"
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn volume(@ptr root: [u16], @ptr mut name: [u16], room: u32, a: u64, b: u64, c: u64, d: u64, e: u32) -> i32 = "GetVolumeInformationW"
+    fn space(@ptr root: [u16], mut free: u64, mut total: u64, other: u64) -> i32 = "GetDiskFreeSpaceExW"
+    // Windows and dragging
+    fn find_window(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW"
+    fn window_process(window: u64, mut process: u32) -> u32 = "GetWindowThreadProcessId"
+    fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW"
+    fn subclass(window: u64, call: u64, id: u64, data: u64) -> i32 = "SetWindowSubclass"
+    fn next_call(window: u64, message: u32, w: u64, l: u64) -> i64 = "DefSubclassProc"
+    fn accept(window: u64, yes: i32) = "DragAcceptFiles"
+    fn dropped(drop: u64, index: u32, to: u64, room: u32) -> u32 = "DragQueryFileW"
+    fn drop_done(drop: u64) = "DragFinish"
+    fn key(code: i32) -> i16 = "GetAsyncKeyState"
+    fn message_box(window: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW"
+    @c_symbol("arcwin_window_call")
+    fn window_call() -> std.ffi.CFn<WindowCall>
+    // The clipboard
+    fn open_clipboard(window: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn get_clipboard(format: u32) -> u64 = "GetClipboardData"
+    fn set_clipboard(format: u32, data: u64) -> u64 = "SetClipboardData"
+    fn take_global(flags: u32, len: u64) -> u64 = "GlobalAlloc"
+    fn lock_global(data: u64) -> u64 = "GlobalLock"
+    fn unlock_global(data: u64) -> i32 = "GlobalUnlock"
+    // The shell
+    fn execute(window: u64, @ptr verb: [u16], @ptr file: [u16], arguments: u64, folder: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn operate(@ptr mut what: [u8]) -> i32 = "SHFileOperationW"
+    fn known_folder(@ptr id: [u8], flags: u32, token: u64, mut path: u64) -> i32 = "SHGetKnownFolderPath"
+    fn changed(event: i32, flags: u32, a: u64, b: u64) = "SHChangeNotify"
+    fn id_list(@ptr path: [u16]) -> u64 = "ILCreateFromPathW"
+    fn id_free(list: u64) = "ILFree"
+    fn data_object(folder: u64, count: u32, @ptr items: [u64], inner: u64, @ptr iid: [u8], mut out: u64) -> i32 = "SHCreateDataObject"
+    fn drag(window: u64, data: u64, source: u64, allowed: u32, mut effect: u32) -> i32 = "SHDoDragDrop"
+    fn item_of(@ptr path: [u16], bind: u64, @ptr iid: [u8], mut out: u64) -> i32 = "SHCreateItemFromParsingName"
+    // COM
+    fn ole_start(reserved: u64) -> i32 = "OleInitialize"
+    fn com_start(reserved: u64, how: u32) -> i32 = "CoInitializeEx"
+    fn com_free(at: u64) = "CoTaskMemFree"
+    fn com_create(@ptr class: [u8], outer: u64, where: u32, @ptr iid: [u8], mut out: u64) -> i32 = "CoCreateInstance"
+    // The server for Explorer
+    fn offer_class(@ptr class: [u8], object: u64, where: u32, how: u32, mut cookie: u32) -> i32 = "CoRegisterClassObject"
+    fn pack_object(@ptr iid: [u8], object: u64, stream: u64) -> i32 = "CoMarshalInterThreadInterfaceInStream"
+    fn unpack_object(stream: u64, @ptr iid: [u8], mut object: u64) -> i32 = "CoGetInterfaceAndReleaseStream"
+    fn withdraw_class(cookie: u32) -> i32 = "CoRevokeClassObject"
+    fn next_message(to: u64, window: u64, from: u32, last: u32) -> i32 = "GetMessageW"
+    fn translate(message: u64) -> i32 = "TranslateMessage"
+    fn dispatch(message: u64) -> i64 = "DispatchMessageW"
+    fn post_quit(code: i32) = "PostQuitMessage"
+    fn set_timer(window: u64, id: u64, millis: u32, call: u64) -> u64 = "SetTimer"
+    fn kill_timer(window: u64, id: u64) -> i32 = "KillTimer"
+    @c_symbol("arcwin_query") fn call_query() -> std.ffi.CFn<WindowCall>
+    @c_symbol("arcwin_count") fn call_count() -> std.ffi.CFn<WindowCall>
+    @c_symbol("arcwin_create") fn call_create() -> std.ffi.CFn<WindowCall>
+    @c_symbol("arcwin_ignore") fn call_ignore() -> std.ffi.CFn<WindowCall>
+    @c_symbol("arcwin_select") fn call_select() -> std.ffi.CFn<WindowCall>
+    @c_symbol("arcwin_selected") fn call_selected() -> std.ffi.CFn<WindowCall>
+    @c_symbol("arcwin_run") fn call_run() -> std.ffi.CFn<WindowCall>
+    // The registry; the keys are predefined handles
+    fn reg_set(root: u64, @ptr key: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], len: u32) -> i32 = "RegSetKeyValueW"
+    fn reg_get(root: u64, @ptr key: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u16], mut len: u32) -> i32 = "RegGetValueW"
+    fn reg_delete_tree(root: u64, @ptr key: [u16]) -> i32 = "RegDeleteTreeW"
+    fn reg_delete_value(root: u64, @ptr key: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+}
+
+/// Methods of COM objects, by their address.
+shareable extern service Com {
+    @indirect fn c0(call: u64, this: u64) -> i32
+    @indirect fn c1(call: u64, this: u64, a: u64) -> i32
+    @indirect fn c2(call: u64, this: u64, a: u64, b: u64) -> i32
+    @indirect fn c3(call: u64, this: u64, a: u64, b: u64, c: u64) -> i32
+}
+
+@derive(Copy) @repr(C, nopad)
+pub struct WindowCall { priv tag: u8 }
+
+pub enum Pick { Archives, Files, Folder, Program, Save { name: str, extension: str } }
+
+/// A drive or a folder that people start from.
+pub struct Spot { pub path: str, pub name: str, pub kind: str, pub free: u64 = 0, pub total: u64 = 0 }
+
+pub shareable service Desk {
+    /// Lets the user choose; empty when they changed their mind.
+    fn choose(what: Pick, title: str, folder: str) -> Vec<str>;
+    /// Does `verb` ("open", "openas", "edit", "runas") with a file or a web page.
+    fn start(verb: str, what: str) -> bool;
+    /// Starts a program and goes on.
+    fn run(program: str, arguments: str) -> bool;
+    /// Lets the loop of the window go round.
+    fn wake();
+    fn reveal(path: str);
+    /// Moves files to the Recycle Bin. Windows asks the user when one can only be deleted for good.
+    fn recycle(paths: Vec<str>) -> bool;
+    fn spots() -> Vec<Spot>;
+    fn hidden(path: str) -> bool;
+    fn own_path() -> str;
+    fn process() -> u32;
+    fn dark() -> bool;
+    /// Starts taking files that are dropped on the window; the answer is what `dropped` needs.
+    fn catch_drops() -> u64;
+    fn drag_out(paths: Vec<str>) -> bool;
+    fn button_down() -> bool;
+    fn copy_text(text: str);
+    fn copy_files(paths: Vec<str>);
+    fn paste_files() -> Vec<str>;
+    fn paste_text() -> str;
+    fn say_error(text: str);
+    fn read_key(key: str, name: str) -> Option<str>;
+    fn write_key(key: str, name: str, value: str) -> bool;
+    fn remove_key(key: str) -> bool;
+    fn remove_value(key: str, name: str) -> bool;
+    /// Tells Explorer that file types changed.
+    fn types_changed();
+}
+
+/// HKEY_CURRENT_USER
+priv const USER: u64 = 0xffff_ffff_8000_0001
+priv const DROP_LIST: u32 = 15
+priv const TEXT: u32 = 13
+
+/// A class or an interface, as Windows stores its number.
+pub fn guid(text: str) -> [u8; 16] {
+    let order: [u64; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+    let out: [u8; 16] = [0u8; 16]
+    let n: u64 = 0
+    let high: u8 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '-' { continue }
+        let d: u8 = if c <= '9' { c - '0' } else { (c | 0x20) - 'a' + 10 }
+        if n % 2 == 0 { high = d } else { out[order[n / 2]] = high * 16 + d }
+        n += 1
+    }
+    out
+}
+
+pub fn peek64(at: u64) -> u64 needs { Win } {
+    let b: [u8; 8] = [0u8; 8]
+    Win.peek(mut b[0..8], at, 8)
+    std.bytes.load_u64_le(b[0..8], 0)
+}
+
+pub fn poke64(at: u64, v: u64) needs { Win } {
+    let b: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 { b[i] = ((v >> (i * 8)) & 0xff).to_u8() }
+    Win.poke(at, b[0..8], 8)
+}
+
+/// The address of a method of a COM object.
+pub fn method(object: u64, n: u64) -> u64 needs { Win } { peek64(peek64(object) + n * 8) }
+
+pub fn com_release(object: u64) needs { Win, Com } { if object != 0 { let _ = Com.c0(method(object, 2), object) } }
+
+/// Text that ends with a zero, from memory of Windows.
+pub fn text_at(at: u64) -> str needs { Win } {
+    let out: Vec<u16> = []
+    let b: [u8; 2] = [0u8; 2]
+    let p = at
+    while out.len() < 32_768 {
+        Win.peek(mut b[0..2], p, 2)
+        let c = b[0].to_u16() | (b[1].to_u16() << 8)
+        if c == 0 { break }
+        out.push(c)
+        p += 2
+    }
+    arc.from_utf16(out)
+}
+
+/// Text in memory that Windows can keep an address of.
+pub fn put_text(text: str) -> u64 needs { Win } {
+    let b = as_bytes(arc.wide(text))
+    let at = Win.take(0x40, b.len())
+    Win.poke(at, b, b.len())
+    at
+}
+
+/// The same, remembered in `kept` to be given back later.
+priv fn kept_text(mut kept: Vec<u64>, text: str) -> u64 needs { Win } {
+    let at = put_text(text)
+    kept.push(at)
+    at
+}
+
+priv fn as_bytes(w: Vec<u16>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for c in w { b.push((c & 0xff).to_u8()); b.push((c >> 8).to_u8()) }
+    b
+}
+
+priv fn push64(mut b: Vec<u8>, v: u64) { for i in 0..8u64 { b.push(((v >> (i * 8)) & 0xff).to_u8()) } }
+
+priv fn until_zero(w: Vec<u16>) -> str {
+    let out: Vec<u16> = []
+    for c in w {
+        if c == 0 { break }
+        out.push(c)
+    }
+    arc.from_utf16(out)
+}
+
+/// The path of a shell item, without the item.
+pub fn item_path(item: u64) -> str needs { Win, Com } {
+    let out = Win.take(0x40, 8)
+    let r = Com.c2(method(item, 5), item, 0x8005_8000, out)
+    let at = peek64(out)
+    let _ = Win.give_back(out)
+    com_release(item)
+    if r < 0 || at == 0 { return "" }
+    let text = text_at(at)
+    Win.com_free(at)
+    text
+}
+
+/// The paths in an array of shell items; things that are not files have none.
+pub fn array_paths(items: u64) -> Vec<str> needs { Win, Com } {
+    let out: Vec<str> = []
+    let slot = Win.take(0x40, 8)
+    let _ = Com.c1(method(items, 7), items, slot)
+    let count = peek64(slot) & 0xffff_ffff
+    for i in 0..count {
+        poke64(slot, 0)
+        if Com.c2(method(items, 8), items, i, slot) < 0 { continue }
+        let path = item_path(peek64(slot))
+        if !path.is_empty() { out.push(path) }
+    }
+    let _ = Win.give_back(slot)
+    out
+}
+
+priv fn drop_paths(drop: u64) -> Vec<str> needs { Win } {
+    let out: Vec<str> = []
+    let count = Win.dropped(drop, 0xffff_ffff, 0, 0)
+    for i in 0..count {
+        let len = Win.dropped(drop, i, 0, 0)
+        let at = Win.take(0x40, (len.to_u64() + 1) * 2)
+        let _ = Win.dropped(drop, i, at, len + 1)
+        out.push(text_at(at))
+        let _ = Win.give_back(at)
+    }
+    out
+}
+
+/// Windows calls this for every message of the window; `data` is the box for dropped files.
+@c_fn("arcwin_window_call")
+pub fn window_call(window: u64, message: u32, w: u64, l: u64, _id: u64, data: u64) -> i64 needs { Win } {
+    if message == 0x233 {
+        let paths = drop_paths(w)
+        Win.drop_done(w)
+        let _ = std.hot.try_with_box_mut<Vec<str>, ()>(data, |mut v| { for p in paths { v.push(p.clone()) } })
+        // Wakes the loop of the window.
+        let _ = Win.post(window, 0x8001, 0, 0)
+        return 0
+    }
+    Win.next_call(window, message, w, l)
+}
+
+/// Files dropped since the last call.
+pub fn take_drops(at: u64) -> Vec<str> {
+    if at == 0 { return [] }
+    let out: Vec<str> = []
+    let _ = std.hot.try_with_box_mut<Vec<str>, ()>(at, |mut v| {
+        for p in v { out.push(p.clone()) }
+        v.clear()
+    })
+    out
+}
+
+priv fn own_window() -> u64 needs { Win } {
+    let class = arc.wide("BloodUiWindowClass")
+    let w: u64 = 0
+    loop {
+        w = Win.find_window(0, w, class, 0)
+        if w == 0 { return 0 }
+        let process: u32 = 0
+        let _ = Win.window_process(w, mut process)
+        if process == Win.process() { return w }
+    }
+}
+
+/// `DROPFILES` with the paths.
+priv fn file_list(paths: Vec<str>) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(20, 0u8)
+    b[0] = 20
+    b[16] = 1
+    for p in paths { for c in as_bytes(arc.wide(p)) { b.push(c) } }
+    b.push(0)
+    b.push(0)
+    b
+}
+
+priv fn to_clipboard(format: u32, b: Vec<u8>) needs { Win } {
+    let data = Win.take_global(2, b.len())
+    let at = Win.lock_global(data)
+    if at == 0 { return }
+    Win.poke(at, b, b.len())
+    let _ = Win.unlock_global(data)
+    if Win.open_clipboard(own_window()) == 0 { return }
+    let _ = Win.empty_clipboard()
+    let _ = Win.set_clipboard(format, data)
+    let _ = Win.close_clipboard()
+}
+
+priv fn folder_of_id(id: str) -> str needs { Win } {
+    let at: u64 = 0
+    let g = guid(id)
+    if Win.known_folder(g[0..16], 0, 0, mut at) < 0 { return "" }
+    let path = text_at(at)
+    Win.com_free(at)
+    path
+}
+
+priv fn read_user_key(key: str, name: str) -> Option<str> needs { Win } {
+    let b: Vec<u16> = Vec.filled(4096, 0u16)
+    let len: u32 = 8192
+    // Text, or a number
+    if Win.reg_get(USER, arc.wide(key), arc.wide(name), 2, 0, mut b.view_of_mut(), mut len) == 0 { return .Some(until_zero(b)) }
+    len = 8192
+    if Win.reg_get(USER, arc.wide(key), arc.wide(name), 0x10, 0, mut b.view_of_mut(), mut len) == 0 { return .Some("${b[0]}") }
+    .None
+}
+
+pub layer Desk.Windows: Desk needs { Win, Com } {
+    fn choose(what: Pick, title: str, folder: str) -> Vec<str> {
+        let _ = Win.com_start(0, 2)
+        let save = what is .Save { .. }
+        let class = guid(if save { "c0b4e2f3-ba21-4773-8dba-335ec946eb8b" } else { "dc1c5a9c-e88a-4dde-a5a1-60f82a20aef7" })
+        // GetResults is only a method of IFileOpenDialog; IFileDialog ends before it.
+        let iid = guid(if save { "42f85136-db7e-439c-85f1-e4075d135fc8" } else { "d57c7288-d4ad-4768-be02-9d969532d960" })
+        let d: u64 = 0
+        if Win.com_create(class[0..16], 0, 1, iid[0..16], mut d) < 0 { return [] }
+        let kept: Vec<u64> = []
+        let _ = Com.c1(method(d, 17), d, kept_text(mut kept, title))
+        // FOS_FORCEFILESYSTEM, and what else the question needs
+        let options: u64 = 0x40
+        match what {
+            .Folder => { options |= 0x20 },
+            .Archives | .Files => { options |= 0x200 | 0x1000 },
+            .Program => { options |= 0x1000 },
+            .Save { name, extension } => {
+                options |= 2
+                let _ = Com.c1(method(d, 15), d, kept_text(mut kept, name))
+                let _ = Com.c1(method(d, 22), d, kept_text(mut kept, extension))
+            },
+        }
+        let _ = Com.c1(method(d, 9), d, options)
+        let filter = match what {
+            .Archives => ("Archives", "*.zip;*.7z;*.rar;*.tar;*.gz;*.tgz;*.zst;*.tzst;*.xz;*.txz;*.bz2;*.tbz2;*.iso;*.cab;*.msi;*.wim;*.001;*.jar;*.apk;*.epub"),
+            .Program => ("Programs", "*.exe;*.cmd;*.bat;*.com"),
+            .Save { name: _, extension } => if extension.is_empty() { ("", "") } else { ("Archive", "*.$extension") },
+            _ => ("", ""),
+        }
+        if !filter.0.is_empty() {
+            let specs = Win.take(0x40, 32)
+            kept.push(specs)
+            poke64(specs, kept_text(mut kept, filter.0))
+            poke64(specs + 8, kept_text(mut kept, filter.1))
+            poke64(specs + 16, kept_text(mut kept, "All files"))
+            poke64(specs + 24, kept_text(mut kept, "*.*"))
+            let _ = Com.c2(method(d, 4), d, 2, specs)
+        }
+        if !folder.is_empty() {
+            let item: u64 = 0
+            let shell_item = guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")
+            if Win.item_of(arc.wide(folder), 0, shell_item[0..16], mut item) >= 0 {
+                let _ = Com.c1(method(d, 12), d, item)
+                com_release(item)
+            }
+        }
+        let out: Vec<str> = []
+        if Com.c1(method(d, 3), d, own_window()) >= 0 {
+            let slot = Win.take(0x40, 8)
+            kept.push(slot)
+            if what is .Archives | .Files {
+                if Com.c1(method(d, 27), d, slot) >= 0 {
+                    let items = peek64(slot)
+                    out = array_paths(items)
+                    com_release(items)
+                }
+            } else if Com.c1(method(d, 20), d, slot) >= 0 {
+                let path = item_path(peek64(slot))
+                if !path.is_empty() { out.push(path) }
+            }
+        }
+        com_release(d)
+        for at in kept { let _ = Win.give_back(at) }
+        out
+    }
+    fn start(verb: str, what: str) -> bool {
+        let _ = Win.com_start(0, 2)
+        Win.execute(own_window(), arc.wide(verb), arc.wide(what), 0, 0, 1) > 32
+    }
+    fn run(program: str, arguments: str) -> bool {
+        let _ = Win.com_start(0, 2)
+        let args = put_text(arguments)
+        let r = Win.execute(own_window(), arc.wide("open"), arc.wide(program), args, 0, 1)
+        let _ = Win.give_back(args)
+        r > 32
+    }
+    fn wake() { let w = own_window(); if w != 0 { let _ = Win.post(w, 0x8001, 0, 0) } }
+    fn reveal(path: str) {
+        let _ = Win.com_start(0, 2)
+        let args = put_text("/select,\"$path\"")
+        let _ = Win.execute(own_window(), arc.wide("open"), arc.wide("explorer.exe"), args, 0, 1)
+        let _ = Win.give_back(args)
+    }
+    fn recycle(paths: Vec<str>) -> bool {
+        let _ = Win.com_start(0, 2)
+        let list: Vec<u8> = []
+        for p in paths { for c in as_bytes(arc.wide(p)) { list.push(c) } }
+        list.push(0)
+        list.push(0)
+        let from = Win.take(0x40, list.len())
+        Win.poke(from, list, list.len())
+        let b: Vec<u8> = []
+        push64(mut b, own_window())
+        push64(mut b, 3)
+        push64(mut b, from)
+        push64(mut b, 0)
+        // FOF_ALLOWUNDO, no question for the usual case, but a warning before anything is lost.
+        push64(mut b, 0x40 | 0x10 | 0x4000)
+        push64(mut b, 0)
+        push64(mut b, 0)
+        let r = Win.operate(mut b.view_of_mut())
+        let _ = Win.give_back(from)
+        r == 0 && b[36] == 0
+    }
+    fn spots() -> Vec<Spot> {
+        let out: Vec<Spot> = []
+        for (name, id) in [
+            ("Desktop", "b4bfcc3a-db2c-424c-b029-7fe99a87c641"), ("Downloads", "374de290-123f-4565-9164-39c4925e467b"),
+            ("Documents", "fdd39ad0-238f-46af-adb4-6c85480369c7"), ("Pictures", "33e28130-4e1e-4676-835a-98395c3bc3bb"),
+        ] {
+            let path = folder_of_id(id)
+            if !path.is_empty() { out.push(Spot { path, name: name.clone(), kind: "Folder" }) }
+        }
+        let mask = Win.drives()
+        for i in 0..26u32 {
+            if mask & (1 << i) == 0 { continue }
+            let letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[i.to_u64()..i.to_u64() + 1].clone()
+            let root = "$letter:\\"
+            let kind = match Win.drive_type(arc.wide(root)) { 2 => "Removable drive", 4 => "Network drive", 5 => "Disc drive", _ => "Local drive" }
+            let name: Vec<u16> = Vec.filled(261, 0u16)
+            // Asking a network drive that is away would stop the window for a long time.
+            let label = if kind != "Network drive" && Win.volume(arc.wide(root), mut name.view_of_mut(), 260, 0, 0, 0, 0, 0) != 0 { until_zero(name) } else { "" }
+            let free: u64 = 0
+            let total: u64 = 0
+            if kind != "Network drive" { let _ = Win.space(arc.wide(root), mut free, mut total, 0) }
+            out.push(Spot { path: root, name: if label.is_empty() { "$letter:" } else { "$label ($letter:)" }, kind, free, total })
+        }
+        out
+    }
+    fn hidden(path: str) -> bool {
+        let a = Win.attributes(arc.wide(path))
+        a != 0xffff_ffff && a & 2 != 0
+    }
+    fn own_path() -> str {
+        let to: Vec<u16> = Vec.filled(32_768, 0u16)
+        let _ = Win.own_path(0, mut to.view_of_mut(), 32_768)
+        until_zero(to)
+    }
+    fn process() -> u32 { Win.process() }
+    fn dark() -> bool { !(read_user_key("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme") is .Some("1")) }
+    fn catch_drops() -> u64 {
+        let w = own_window()
+        if w == 0 { return 0 }
+        let at = std.hot.box_new<Vec<str>>([])
+        let _ = Win.subclass(w, Win.window_call().raw(), 1, at)
+        Win.accept(w, 1)
+        at
+    }
+    fn drag_out(paths: Vec<str>) -> bool {
+        let lists: Vec<u64> = []
+        for p in paths {
+            let l = Win.id_list(arc.wide(p))
+            if l != 0 { lists.push(l) }
+        }
+        if lists.is_empty() { return false }
+        // Dragging needs more than CoInitializeEx.
+        let _ = Win.ole_start(0)
+        let iid = guid("0000010e-0000-0000-c000-000000000046")
+        let data: u64 = 0
+        let done = false
+        if Win.data_object(0, lists.len().to_u32(), lists, 0, iid[0..16], mut data) >= 0 {
+            let effect: u32 = 0
+            done = Win.drag(own_window(), data, 0, 1, mut effect) == 0x0004_0100 && effect != 0
+            com_release(data)
+        }
+        for l in lists { Win.id_free(l) }
+        done
+    }
+    fn button_down() -> bool { Win.key(1) < 0 }
+    fn copy_text(text: str) { to_clipboard(TEXT, as_bytes(arc.wide(text))) }
+    fn copy_files(paths: Vec<str>) { to_clipboard(DROP_LIST, file_list(paths)) }
+    fn paste_files() -> Vec<str> {
+        if Win.open_clipboard(own_window()) == 0 { return [] }
+        let data = Win.get_clipboard(DROP_LIST)
+        let out: Vec<str> = if data == 0 { [] } else { drop_paths(data) }
+        let _ = Win.close_clipboard()
+        out
+    }
+    fn paste_text() -> str {
+        if Win.open_clipboard(own_window()) == 0 { return "" }
+        let data = Win.get_clipboard(TEXT)
+        let at = if data == 0 { 0 } else { Win.lock_global(data) }
+        let out = if at == 0 { "" } else { text_at(at) }
+        if at != 0 { let _ = Win.unlock_global(data) }
+        let _ = Win.close_clipboard()
+        out
+    }
+    fn say_error(text: str) { let _ = Win.message_box(0, arc.wide(text), arc.wide(TITLE), 0x10) }
+    fn read_key(key: str, name: str) -> Option<str> { read_user_key(key, name) }
+    fn write_key(key: str, name: str, value: str) -> bool {
+        let w = arc.wide(value)
+        Win.reg_set(USER, arc.wide(key), arc.wide(name), 1, w, w.len().to_u32() * 2) == 0
+    }
+    // 2 and 3: it is not there
+    fn remove_key(key: str) -> bool { Win.reg_delete_tree(USER, arc.wide(key)) is 0 | 2 | 3 }
+    fn remove_value(key: str, name: str) -> bool { Win.reg_delete_value(USER, arc.wide(key), arc.wide(name)) is 0 | 2 | 3 }
+    fn types_changed() { Win.changed(0x0800_0000, 0, 0, 0) }
+}

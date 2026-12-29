@@ -1,0 +1,64 @@
+/// What the program remembers, in a small file.
+namespace arcwin
+
+/// The folder `data` beside a portable program, or the folder of the user.
+pub fn data_folder() -> str needs { Desk, std.sys.Fs, std.sys.Env } {
+    let own = joined(above(Desk.own_path()), "data")
+    if (try std.sys.Fs.exists(own)) is .Ok(true) { return own }
+    match std.sys.Env.var_non_empty("LOCALAPPDATA") { .Some(f) => joined(f, "Blood.Archive"), .None => own }
+}
+
+pub fn place(formats: Vec<arc.Format>, f: arc.Format) -> u64 {
+    for i in 0..formats.len() { if formats[i] == f { return i } }
+    0
+}
+
+pub fn plan_json(p: Plan) -> str {
+    let level: u64 = match p.level { .Store => 0, .Fast => 1, .Normal => 2, .Maximum => 3 }
+    "{\"format\":${arc.json_text(ending(p.format))},\"level\":$level,\"dictionary\":${p.dictionary},\"solid\":${p.solid},\"threads\":${p.threads},\"part\":${p.part},\"verify\":${p.verify}}"
+}
+
+pub fn State.settings(s: State) -> str {
+    let own = ""
+    for i in 0..s.presets.len() { if i > 0 { own.push(",") }; own.push("\n    "); own.push(plan_json(s.presets[i])) }
+    "{\n  \"dark\": ${s.dark},\n  \"hidden\": ${s.hidden},\n  \"info\": ${s.info},\n  \"updates\": ${s.updates},\n  \"editor\": ${arc.json_text(s.editor)},\n  \"rar\": ${arc.json_text(s.rar)},\n  \"folder\": ${arc.json_text(s.folder)},\n  \"plan\": ${plan_json(s.plan)},\n  \"presets\": [$own]\n}\n"
+}
+
+/// A settings file that somebody changed by hand must not stop the program, so whatever is wrong is left out.
+pub fn State.load(mut s: State, text: str) {
+    let v = std.json.Value.parse(text) catch { _ => return }
+    s.dark = flag(v, "dark", s.dark)
+    s.hidden = flag(v, "hidden", s.hidden)
+    s.info = flag(v, "info", s.info)
+    s.updates = flag(v, "updates", s.updates)
+    s.editor = words_of(v, "editor", s.editor)
+    s.rar = words_of(v, "rar", s.rar)
+    s.folder = words_of(v, "folder", s.folder)
+    if v.get_view("plan") is .Some(p) { s.plan = plan_of(p) }
+    if v.get_view("presets") is .Some(list) { for i in 0..std.num.min(list.len(), 12) { if list.at_view(i) is .Some(p) { s.presets.push(plan_of(p)) } } }
+}
+
+priv fn flag(v: std.json.Value, key: str, old: bool) -> bool { match v.get_view(key) { .Some(x) => x.as_bool() ?? old, .None => old } }
+priv fn number(v: std.json.Value, key: str) -> u64 { match v.get_view(key) { .Some(x) => x.as_u64() ?? 0, .None => 0 } }
+priv fn words_of(v: std.json.Value, key: str, old: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? old.clone(), .None => old.clone() } }
+
+priv fn plan_of(v: std.json.Value) -> Plan {
+    let p = Plan {}
+    let name = words_of(v, "format", "zip")
+    for f in FORMATS { if ending(f) == name { p.format = f } }
+    p.level = LEVELS[std.num.min(number(v, "level"), 3)]
+    p.dictionary = std.num.min(number(v, "dictionary"), 512)
+    p.solid = flag(v, "solid", true)
+    p.threads = std.num.min(number(v, "threads"), 1024)
+    p.part = std.num.min(number(v, "part"), 1_000_000)
+    p.verify = flag(v, "verify", true)
+    p
+}
+
+/// `7z, best, 64 MB dictionary`
+pub fn plan_name(p: Plan) -> str {
+    let out = "${std.text.ascii_upper_str(ending(p.format))}, ${match p.level { .Store => "no compression", .Fast => "fast", .Normal => "normal", .Maximum => "best" }}"
+    if p.dictionary > 0 && largest(p.format) > 0 { out.push(", ${p.dictionary} MB") }
+    if p.part > 0 && can_split(p.format) { out.push(", parts of ${p.part} MB") }
+    out
+}

@@ -1,0 +1,294 @@
+/// Every kind of archive looks the same from here: a list of entries, and a reader for their data.
+namespace arc
+
+@derive(Copy, Eq, Show)
+pub enum Format { Zip, SevenZip, Tar, TarGz, TarZst, TarXz, TarBz2, Gz, Zst, Xz, Bz2, Iso, Cab, Msi, Wim, Rar }
+
+pub struct OpenOptions {
+    pub password: Option<str> = .None
+    /// How to read names of old ZIPs.
+    pub names: Names = .Auto
+}
+
+/// Everything about an archive but its file, so that threads can share it.
+pub struct Index {
+    pub format: Format
+    pub entries: Vec<Entry>
+    pub warnings: Vec<str>
+    pub password: Option<str>
+    /// 7z: whether the names are encrypted.
+    pub hidden: bool = false
+    pub blocks: Vec<Block>
+    pub streams: Vec<(u64, u64)>
+    /// Cabinets.
+    pub folders: Vec<CabFolder>
+    pub wim: WimIndex
+    pub rars: Vec<RarBlock>
+    pub path_bytes: u64 = 0
+}
+
+pub linear struct Archive { pub disk: Disk, pub index: Index }
+
+pub fn Archive.close(move a: Archive) needs { Watch, std.sys.Fs } {
+    let Archive { disk, index: _ } = move a
+    Disk.close(move disk)
+}
+
+/// What compresses the whole file; `.None` for formats that have a directory.
+pub fn Format.outer(f: Format) -> Option<Method> {
+    match f {
+        .Tar => .Some(.Stored),
+        .TarGz | .Gz => .Some(.Gzip),
+        .TarZst | .Zst => .Some(.Zstd),
+        .TarXz | .Xz => .Some(.Xz),
+        .TarBz2 | .Bz2 => .Some(.Bzip2),
+        _ => .None,
+    }
+}
+
+/// A TAR that has to be unpacked from its start to know what is in it.
+pub fn Format.is_packed_tar(f: Format) -> bool { f is .TarGz | .TarZst | .TarXz | .TarBz2 }
+
+pub fn Archive.open(path: str, opts: OpenOptions) -> Archive needs { Watch, Host, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let a = Archive.open_quick(path, opts)?
+    if a.index.format.is_packed_tar() {
+        let failed: Option<Failed> = try { a.index.entries = tar_entries(a.disk, a.index.format)?; .None } catch { x => .Some(x) }
+        if failed is .Some(x) {
+            Archive.close(move a)
+            fail Failed { message: x.message.clone() }
+        }
+    }
+    a
+}
+
+/// Like `open`, but the entries of a compressed TAR are not read: `TarWalk` gives them with their data.
+pub fn Archive.open_quick(path: str, opts: OpenOptions) -> Archive needs { Watch, Host, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let disk = open_disk(path)?
+    let index = read_index(disk, path, opts) catch { x => { Disk.close(move disk); fail x } }
+    Archive { disk: move disk, index }
+}
+
+pub fn read_index(d: Disk, path: str, opts: OpenOptions) -> Index needs { Watch, Host, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let format = format_of(d, path)?
+    let x = Index { format, entries: [], warnings: [], password: opts.password.clone(), blocks: [], streams: [], folders: [], rars: [], wim: WimIndex { method: 0, chunk: 0, blobs: [] } }
+    match format {
+        .Zip => { x.entries = read_zip(d, opts.names)? },
+        .SevenZip => read_7z(d, mut x)?,
+        .Tar => { x.entries = tar_entries(d, format)? },
+        .Cab => read_cab(d, mut x, opts.names)?,
+        .Msi => read_msi(d, mut x, opts.names)?,
+        .Wim => read_wim(d, mut x)?,
+        .Iso => read_disc(d, mut x)?,
+        .Rar => read_rar(d, mut x, opts.names)?,
+        .Gz | .Zst | .Xz | .Bz2 => x.entries.push(Entry { name: inner_name(path), size: NONE, packed: d.size(), method: format.outer() ?? .Stored }),
+        _ => (),
+    }
+    x
+}
+
+/// The name of the only file in `path`: without the ending of the compression.
+pub fn inner_name(path: str) -> str {
+    let name = std.path.file_name_in(std.path.host_flavor(), path) catch { NotFound => "data" }
+    if part_of(name) is .Some((whole, _)) { name = whole }
+    let lower = std.text.ascii_lower_str(name)
+    for (end, instead) in TAR_ENDINGS {
+        if instead.is_empty() && lower.ends_with(end) && name.len() > end.len() { return name[0..name.len() - end.len()].clone() }
+    }
+    for end in [".gz", ".zst", ".zstd", ".xz", ".bz2", ".bzip2"] {
+        if lower.ends_with(end) && name.len() > end.len() { return name[0..name.len() - end.len()].clone() }
+    }
+    "$name.unpacked"
+}
+
+/// Endings of compressed TARs, and what is left of the short ones.
+priv const TAR_ENDINGS: [(str, str); 9] = [
+    (".tar.gz", ".tar"), (".tar.zst", ".tar"), (".tar.xz", ".tar"), (".tar.bz2", ".tar"),
+    (".tgz", ""), (".tzst", ""), (".txz", ""), (".tbz2", ""), (".tbz", ""),
+]
+
+pub fn Format.label(f: Format) -> str {
+    match f {
+        .Zip => "ZIP", .SevenZip => "7z", .Tar => "TAR", .TarGz => "TAR.GZ", .TarZst => "TAR.ZST", .TarXz => "TAR.XZ", .TarBz2 => "TAR.BZ2",
+        .Gz => "GZ", .Zst => "ZST", .Xz => "XZ", .Bz2 => "BZ2", .Iso => "ISO", .Cab => "CAB", .Msi => "MSI", .Wim => "WIM", .Rar => "RAR",
+    }
+}
+
+pub fn format_by_name(path: str) -> Option<Format> {
+    let whole = match part_of(path) { .Some((w, _)) => w, .None => path.clone() }
+    let lower = std.text.ascii_lower_str(whole)
+    for (ends, f) in NAMES { for end in ends.split(" ") { if lower.ends_with(end) { return .Some(f) } } }
+    .None
+}
+
+priv const NAMES: [(str, Format); 11] = [
+    (".tar.gz .tgz", .TarGz), (".tar.zst .tzst", .TarZst), (".tar.xz .txz", .TarXz), (".tar.bz2 .tbz2 .tbz", .TarBz2), (".tar", .Tar),
+    (".zip", .Zip), (".7z", .SevenZip), (".gz", .Gz), (".zst .zstd", .Zst), (".xz", .Xz), (".bz2 .bzip2", .Bz2),
+]
+
+/// What the file is, by its first bytes. A program that unpacks itself has the directory of a ZIP at its end.
+pub fn format_of(d: Disk, path: str) -> Format needs { Watch, std.sys.Fs } fails { Failed } {
+    let head = std.bytes.Bytes.new()
+    let n = d.read(0, 512, mut head)?
+    head.resize(512, 0)
+    let b = head.view_of()
+    if n >= 32 && is_7z(b) { return .SevenZip }
+    if rar_version(b) != 0 { return .Rar }
+    if is_cab(b) { return .Cab }
+    if is_wim(b) { return .Wim }
+    if is_ole(b) { return .Msi }
+    if n >= 4 && b[0] == 'P' && b[1] == 'K' && ((b[2] == 3 && b[3] == 4) || (b[2] == 5 && b[3] == 6) || (b[2] == 7 && b[3] == 8)) { return .Zip }
+    let first = u32_at(b, 0)
+    let packed: Option<(Format, Format)> = if first & 0xffff == 0x8b1f {
+        .Some((.Gz, .TarGz))
+    } else if first == 0xfd2f_b528 || first & 0xffff_fff0 == 0x184d_2a50 {
+        .Some((.Zst, .TarZst))
+    } else if first == 0x587a_37fd && b[4] == 'Z' && b[5] == 0 {
+        .Some((.Xz, .TarXz))
+    } else if first & 0xff_ffff == 0x68_5a42 && b[3] >= '1' && b[3] <= '9' && (b[4] == 0x31 || b[4] == 0x17) {
+        .Some((.Bz2, .TarBz2))
+    } else {
+        .None
+    }
+    if packed is .Some((single, with_tar)) {
+        let lower = std.text.ascii_lower_str(path)
+        for (end, _) in TAR_ENDINGS { if lower.ends_with(end) { return with_tar } }
+        return if holds_tar(d, single) { with_tar } else { single }
+    }
+    if n == 512 && tar_sum(b) { return .Tar }
+    if is_disc(d) { return .Iso }
+    if has_directory(d) { return .Zip }
+    let zeros = n > 0
+    for i in 0..n { if b[i] != 0 { zeros = false } }
+    if zeros || std.text.ascii_lower_str(path).ends_with(".tar") { return .Tar }
+    fail Failed { message: "this is not an archive that this program knows" }
+}
+
+priv fn is_disc(d: Disk) -> bool needs { Watch, std.sys.Fs } {
+    if has_udf(d) { return true }
+    let b = read_place(d, 16 * SECTOR, 8) catch { _ => return false }
+    is_iso_mark(b)
+}
+
+/// An image with both holds the same files twice, and only UDF has large ones.
+priv fn read_disc(d: Disk, mut x: Index) needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    if !has_udf(d) { return read_iso(d, mut x)? }
+    let failed: Option<Failed> = try { read_udf(d, mut x)?; .None } catch { f => .Some(f) }
+    if failed is .Some(f) {
+        x.entries.clear()
+        read_iso(d, mut x) catch { _ => fail Failed { message: f.message.clone() } }
+    }
+}
+
+/// Opens the archive with everything that belongs to it: cabinets can go on in others, and installers use some.
+pub fn open_disk(path: str) -> Disk needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    let d = Disk.open(path)?
+    let files: Vec<str> = try {
+        match format_of(d, path)? {
+            .Cab => cab_files(d, path)?,
+            .Rar => rar_files(d, path)?,
+            .Msi => msi_files(d, path)?,
+            _ => [],
+        }
+    } catch { f => { Disk.close(move d); fail f } }
+    if files.len() < 2 { return move d }
+    Disk.close(move d)
+    Disk.open_all(files)?
+}
+
+priv fn holds_tar(d: Disk, single: Format) -> bool needs { Watch, std.sys.Fs } {
+    try {
+        let src = Source.new()
+        src.open(single.outer() ?? .Stored, Feed.plain(0, d.size()), NONE, NO_PROPS)?
+        let head = std.bytes.Bytes.new()
+        src.take(d, 512, mut head)? == 512 && tar_sum(head.view_of())
+    } catch { _ => false }
+}
+
+/// The data of the entries, one after another. Entries that share a stream should come in their order.
+pub struct Reader {
+    pub src: Source
+    /// What of the current entry is still to come, `NONE` when nobody knows.
+    pub left: u64 = 0
+    stream: u64 = NONE
+    pos: u64 = 0
+}
+
+pub fn Reader.new() -> Reader { Reader { src: Source.new() } }
+
+/// For somebody who opens the stream: what follows an entry belongs to the others.
+pub fn Reader.in_stream() -> Reader { Reader { src: Source.new(), stream: 0 } }
+
+pub fn Reader.open(mut r: Reader, x: Index, d: Disk, i: u64) needs { Watch, std.sys.Fs } fails { Failed } {
+    let e = x.entries[i]
+    r.left = e.size
+    if e.stream == NONE {
+        r.stream = NONE
+        match x.format {
+            .Zip => r.src.open_zip(d, e, x.password)?,
+            .Rar => if e.parts.is_empty() { r.src.open_rar(x.rars[e.at], x.password) } else { r.src.open(.Stored, Feed.plain(0, 0), 0, NO_PROPS)? },
+            .Wim => if e.parts.is_empty() { r.src.open_blob(d, x.wim, x.wim.blobs[e.at])? } else { r.src.open(.Stored, Feed.plain(0, 0), 0, NO_PROPS)? },
+            _ => {
+                let feed = Feed { parts: if e.parts.is_empty() { [(e.at, e.packed)] } else { e.parts.clone() } }
+                r.src.open(e.method, move feed, e.size, NO_PROPS)?
+            },
+        }
+        return
+    }
+    if r.stream != e.stream || r.pos > e.offset {
+        r.stream = NONE
+        match x.format {
+            .SevenZip => r.src.open_block(x.blocks[e.stream], x.streams, x.password)?,
+            .Cab | .Msi => r.src.open_folder(x.folders[e.stream])?,
+            .Rar => r.src.open_rar(x.rars[e.stream], x.password),
+            _ => r.src.open(x.format.outer() ?? .Stored, Feed.plain(0, d.size()), NONE, NO_PROPS)?,
+        }
+        r.stream = e.stream
+        r.pos = 0
+    }
+    let n = e.offset - r.pos
+    r.src.skip(d, n) catch { f => { r.stream = NONE; fail f } }
+    r.pos = e.offset
+}
+
+/// The data that waits to be used.
+pub fn Reader.piece(r: Reader) -> [u8] from { r } {
+    let p = r.src.piece()
+    p[0..std.num.min(p.len(), r.left)]
+}
+
+pub fn Reader.used(mut r: Reader, n: u64) {
+    r.src.used(n)
+    r.pos += n
+    if r.left != NONE { r.left -= n }
+}
+
+/// Gets the next piece when the last one is used up. It is empty only at the end of the entry.
+pub fn Reader.next(mut r: Reader, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    if r.left == 0 || !r.src.piece().is_empty() { return }
+    r.src.next(d) catch { f => { r.stream = NONE; fail f } }
+    if r.src.piece().is_empty() {
+        if r.left != NONE { fail Failed { message: "the packed data ends too early" } }
+        r.left = 0
+    }
+}
+
+/// Checks what comes after the last byte: nothing may follow, and the checksums of the stream must fit.
+pub fn Reader.finish(mut r: Reader, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    if r.stream == NONE || r.src.left() == 0 { r.src.finish(d)? }
+}
+
+/// The whole entry, checked; for small ones that have to be in memory.
+pub fn Reader.all(mut r: Reader, x: Index, d: Disk, i: u64, most: u64) -> std.bytes.Bytes needs { Watch, std.sys.Fs } fails { Failed } {
+    r.open(x, d, i)?
+    let out = std.bytes.Bytes.new()
+    while r.left > 0 {
+        r.next(d)?
+        let n = r.piece().len()
+        if out.len() + n > most { fail Failed { message: "it is too large" } }
+        out.push_bytes(r.piece())
+        r.used(n)
+    }
+    r.finish(d)?
+    if x.entries[i].crc is .Some(want) && std.hash.crc32(out.view_of()) != want { fail bad_sum() }
+    out
+}

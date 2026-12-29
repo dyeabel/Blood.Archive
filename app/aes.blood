@@ -1,0 +1,192 @@
+/// AES with keys of 128 to 256 bits, as archives use it: CBC, and the counter mode of ZIP.
+/// It looks up tables, so it is no protection against somebody who measures this computer meanwhile.
+namespace arc
+
+pub struct Aes {
+    /// Round keys for packing, and for unpacking in the order in which they are used.
+    enc: [u32; 60] = [0; 60]
+    dec: [u32; 60] = [0; 60]
+    rounds: u64 = 0
+    sbox: Vec<u8>
+    back: Vec<u8>
+    /// For each byte, its part of a mixed column; the other rows are rotations.
+    te: Vec<u32>
+    td: Vec<u32>
+}
+
+@overflow(wrap)
+priv fn double(x: u8) -> u8 { (x << 1) ^ (if x & 0x80 != 0 { 0x1b } else { 0 }) }
+
+@overflow(wrap)
+priv fn by(x: u8, n: u8) -> u8 {
+    let out: u8 = 0
+    let y = x
+    let m = n
+    while m != 0 {
+        if m & 1 == 1 { out ^= y }
+        y = double(y)
+        m >>= 1
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn Aes.new(key: [u8]) -> Aes {
+    let sbox: Vec<u8> = Vec.filled(256, 0u8)
+    let back: Vec<u8> = Vec.filled(256, 0u8)
+    // Walks through all values and their inverses at the same time.
+    let p: u8 = 1
+    let q: u8 = 1
+    while true {
+        p = p ^ double(p)
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        if q & 0x80 != 0 { q ^= 9 }
+        let s = q ^ (q << 1 | q >> 7) ^ (q << 2 | q >> 6) ^ (q << 3 | q >> 5) ^ (q << 4 | q >> 4) ^ 0x63
+        sbox[p.to_u64()] = s
+        if p == 1 { break }
+    }
+    sbox[0] = 0x63
+    for i in 0..256 { back[sbox[i].to_u64()] = i.to_u8() }
+    let te: Vec<u32> = []
+    let td: Vec<u32> = []
+    for i in 0..256 {
+        let s = sbox[i]
+        te.push(double(s).to_u32() | s.to_u32() << 8 | s.to_u32() << 16 | (double(s) ^ s).to_u32() << 24)
+        let r = back[i]
+        td.push(by(r, 14).to_u32() | by(r, 9).to_u32() << 8 | by(r, 13).to_u32() << 16 | by(r, 11).to_u32() << 24)
+    }
+    let a = Aes { sbox, back, te, td }
+    let n = key.len() / 4
+    a.rounds = n + 6
+    let round: u8 = 1
+    for i in 0..4 * (a.rounds + 1) {
+        if i < n { a.enc[i] = std.bytes.load_u32_le(key, 4 * i); continue }
+        let t = a.enc[i - 1]
+        if i % n == 0 {
+            t = a.sub(t.rotate_right(8)) ^ round.to_u32()
+            round = double(round)
+        } else if n > 6 && i % n == 4 {
+            t = a.sub(t)
+        }
+        a.enc[i] = a.enc[i - n] ^ t
+    }
+    for r in 0..a.rounds + 1 {
+        for c in 0..4 {
+            let v = a.enc[4 * (a.rounds - r) + c]
+            if r > 0 && r < a.rounds {
+                let w = a.sub(v)
+                v = a.td[byte_of(w, 0)] ^ a.td[byte_of(w, 1)].rotate_left(8) ^ a.td[byte_of(w, 2)].rotate_left(16) ^ a.td[byte_of(w, 3)].rotate_left(24)
+            }
+            a.dec[4 * r + c] = v
+        }
+    }
+    a
+}
+
+@inline
+priv fn byte_of(w: u32, k: u32) -> u64 { ((w >> (8 * k)) & 0xff).to_u64() }
+
+priv fn Aes.sub(a: Aes, w: u32) -> u32 {
+    a.sbox[byte_of(w, 0)].to_u32() | a.sbox[byte_of(w, 1)].to_u32() << 8 | a.sbox[byte_of(w, 2)].to_u32() << 16 | a.sbox[byte_of(w, 3)].to_u32() << 24
+}
+
+@overflow(wrap)
+pub fn Aes.encrypt(a: Aes, x: [u32; 4]) -> [u32; 4] {
+    let s = x
+    for c in 0..4 { s[c] ^= a.enc[c] }
+    for r in 1..a.rounds {
+        let t = s
+        for c in 0..4 {
+            s[c] = a.te[byte_of(t[c], 0)] ^ a.te[byte_of(t[(c + 1) & 3], 1)].rotate_left(8) ^ a.te[byte_of(t[(c + 2) & 3], 2)].rotate_left(16)
+                ^ a.te[byte_of(t[(c + 3) & 3], 3)].rotate_left(24) ^ a.enc[4 * r + c]
+        }
+    }
+    let t = s
+    for c in 0..4 {
+        s[c] = a.sub(t[c] & 0xff | t[(c + 1) & 3] & 0xff00 | t[(c + 2) & 3] & 0xff_0000 | t[(c + 3) & 3] & 0xff00_0000) ^ a.enc[4 * a.rounds + c]
+    }
+    s
+}
+
+@overflow(wrap)
+pub fn Aes.decrypt(a: Aes, x: [u32; 4]) -> [u32; 4] {
+    let s = x
+    for c in 0..4 { s[c] ^= a.dec[c] }
+    for r in 1..a.rounds {
+        let t = s
+        for c in 0..4 {
+            s[c] = a.td[byte_of(t[c], 0)] ^ a.td[byte_of(t[(c + 3) & 3], 1)].rotate_left(8) ^ a.td[byte_of(t[(c + 2) & 3], 2)].rotate_left(16)
+                ^ a.td[byte_of(t[(c + 1) & 3], 3)].rotate_left(24) ^ a.dec[4 * r + c]
+        }
+    }
+    let t = s
+    for c in 0..4 {
+        let w = t[c] & 0xff | t[(c + 3) & 3] & 0xff00 | t[(c + 2) & 3] & 0xff_0000 | t[(c + 1) & 3] & 0xff00_0000
+        s[c] = (a.back[byte_of(w, 0)].to_u32() | a.back[byte_of(w, 1)].to_u32() << 8 | a.back[byte_of(w, 2)].to_u32() << 16 | a.back[byte_of(w, 3)].to_u32() << 24)
+            ^ a.dec[4 * a.rounds + c]
+    }
+    s
+}
+
+pub fn words(b: [u8]) -> [u32; 4] {
+    [std.bytes.load_u32_le(b, 0), std.bytes.load_u32_le(b, 4), std.bytes.load_u32_le(b, 8), std.bytes.load_u32_le(b, 12)]
+}
+
+@inline
+pub fn put32(mut b: [u8], at: u64, v: u32) {
+    b[at] = v.to_u8()
+    b[at + 1] = (v >> 8).to_u8()
+    b[at + 2] = (v >> 16).to_u8()
+    b[at + 3] = (v >> 24).to_u8()
+}
+
+/// Whole blocks in place; `iv` goes on with the next call.
+pub fn Aes.cbc_decrypt(a: Aes, mut iv: [u32; 4], mut b: [u8]) {
+    let at: u64 = 0
+    while at + 16 <= b.len() {
+        let x = words(b[at..at + 16])
+        let y = a.decrypt(x)
+        for c in 0..4 { put32(mut b, at + 4 * c, y[c] ^ iv[c]) }
+        iv = x
+        at += 16
+    }
+}
+
+pub fn Aes.cbc_encrypt(a: Aes, mut iv: [u32; 4], mut b: [u8]) {
+    let at: u64 = 0
+    while at + 16 <= b.len() {
+        let x = words(b[at..at + 16])
+        for c in 0..4 { x[c] ^= iv[c] }
+        iv = a.encrypt(x)
+        for c in 0..4 { put32(mut b, at + 4 * c, iv[c]) }
+        at += 16
+    }
+}
+
+/// The counter mode of ZIP, whose counter is little-endian and starts at 1. `at` is where `b` is in the data.
+pub fn Aes.counter(a: Aes, at: u64, mut b: [u8]) {
+    let k: u64 = 0
+    while k < b.len() {
+        let n = (at + k) / 16 + 1
+        let pad = a.encrypt([(n & 0xffff_ffff).to_u32(), (n >> 32).to_u32(), 0, 0])
+        let from = (at + k) % 16
+        for j in from..16 {
+            if k == b.len() { break }
+            b[k] = b[k] ^ (pad[j / 4] >> (8 * (j % 4)).to_u32()).to_u8()
+            k += 1
+        }
+    }
+}
+
+test "AES gives what the standard says" {
+    for len in [16u64, 24, 32] {
+        let key: Vec<u8> = Vec.from_fn(len, { i => i.to_u8() })
+        let plain: Vec<u8> = Vec.from_fn(16, { i => (i * 17).to_u8() })
+        let a = Aes.new(key)
+        let x = a.encrypt(words(plain))
+        assert x[0] == if len == 16 { 0xd8e0c469u32 } else if len == 24 { 0xa47ca9ddu32 } else { 0xcab7a28eu32 }
+        assert a.decrypt(x) == words(plain)
+    }
+}

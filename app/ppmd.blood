@@ -1,0 +1,768 @@
+/// PPMd, variant H: it guesses the next byte from the ones before it. 7z and RAR 3 use it for text.
+///
+/// The model lives in one block of memory with addresses into it, as its author Dmitry Shkarin designed it, because
+/// packer and unpacker have to run out of memory at the same byte. This follows the public domain version of Igor Pavlov.
+namespace arc
+
+/// What `Ppmd.symbol` returns when the model has no byte: the end, or damaged data.
+pub const NO_SYMBOL: u64 = 256
+
+priv const UNIT: u64 = 12
+priv const STATE: u64 = 6
+priv const SIZES: u64 = 38
+priv const MOST_FREQ: u32 = 124
+priv const BIN_SCALE: u32 = 16_384
+priv const BIN_ESC: [u32; 8] = [0x3cdd, 0x1f3f, 0x59bf, 0x48f3, 0x64a1, 0x5abc, 0x6632, 0x6051]
+priv const EXP_ESC: [u32; 16] = [25, 14, 9, 7, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2]
+
+// A state has 6 bytes: symbol, frequency, successor. A context has 12: how many states, the sum of their frequencies,
+// the address of the states, and the shorter context. The only state of a context lies in it, from byte 2 on.
+
+pub struct Ppmd {
+    mem: Vec<u8>
+    size: u64 = 0
+    order: u64 = 0
+    least: u64 = 0
+    most: u64 = 0
+    found: u64 = 0
+    fall: u64 = 0
+    esc: u32 = 0
+    success: u32 = 0
+    high: u32 = 0
+    run: i32 = 0
+    first_run: i32 = 0
+    glue: u32 = 0
+    low_unit: u64 = 0
+    high_unit: u64 = 0
+    text: u64 = 0
+    units: u64 = 0
+    /// Free pieces by their size, and the sizes.
+    free: [u64; 38]
+    units_of: [u64; 38]
+    size_of: [u64; 128]
+    by_states: [u32; 256]
+    see_of: [u64; 256]
+    /// Each guess of an escape: sum, shift and count.
+    see: Vec<u16>
+    see_shift: Vec<u8>
+    see_count: Vec<u8>
+    bin: Vec<u16>
+    /// Symbols with the current turn are out for this byte.
+    mask: [u32; 256]
+    turn: u32 = 0
+    range: u32 = 0
+    code: u32 = 0
+    low: u32 = 0
+    /// RAR packs the numbers in another way than 7z.
+    rar: bool = false
+    fresh: bool = false
+}
+
+pub fn Ppmd.new() -> Ppmd {
+    Ppmd { mem: [], free: [0; 38], units_of: [0; 38], size_of: [0; 128], by_states: [0; 256], see_of: [0; 256], see: [], see_shift: [], see_count: [], bin: [], mask: [0; 256] }
+}
+
+pub fn Ppmd.ready(p: Ppmd) -> bool { p.order > 0 }
+
+/// Forgets everything, also what the memory is needed for.
+pub fn Ppmd.drop(mut p: Ppmd) {
+    p.mem = []
+    p.order = 0
+}
+
+/// `size` is the memory of the model.
+pub fn Ppmd.start(mut p: Ppmd, order: u64, size: u64, rar: bool) {
+    p.rar = rar
+    p.fresh = true
+    p.order = order
+    if p.size != size || p.mem.is_empty() {
+        p.size = size
+        p.mem = []
+        p.mem = Vec.filled(size + 64, 0u8)
+    }
+    let k: u64 = 0
+    for i in 0..SIZES {
+        for _ in 0..(if i >= 12 { 4u64 } else { i / 4 + 1 }) {
+            p.size_of[k] = i
+            k += 1
+        }
+        p.units_of[i] = k
+    }
+    for i in 0..256 { p.by_states[i] = if i < 2 { (2 * i).to_u32() } else if i < 11 { 4 } else { 6 } }
+    let m: u64 = 3
+    let left: u64 = 1
+    for i in 0..256 {
+        if i < 3 { p.see_of[i] = i; continue }
+        p.see_of[i] = m
+        left -= 1
+        if left == 0 {
+            m += 1
+            left = m - 2
+        }
+    }
+    p.see = Vec.filled(400, 0u16)
+    p.see_shift = Vec.filled(400, 0u8)
+    p.see_count = Vec.filled(400, 0u8)
+    p.bin = Vec.filled(8192, 0u16)
+    p.restart()
+}
+
+@inline
+priv fn Ppmd.g16(p: Ppmd, at: u64) -> u32 { std.bytes.load_u16_le(p.mem.view_of(), at).to_u32() }
+@inline
+priv fn Ppmd.g32(p: Ppmd, at: u64) -> u64 { std.bytes.load_u32_le(p.mem.view_of(), at).to_u64() }
+@inline
+priv fn Ppmd.s16(mut p: Ppmd, at: u64, v: u32) {
+    p.mem[at] = v.to_u8()
+    p.mem[at + 1] = (v >> 8).to_u8()
+}
+@inline
+priv fn Ppmd.s32(mut p: Ppmd, at: u64, v: u64) {
+    let m = p.mem.view_of_mut()
+    std.bytes.store_u32_le_slice(mut m, at, v.to_u32())
+}
+@inline
+priv fn Ppmd.freq(p: Ppmd, s: u64) -> u32 { p.mem[s + 1].to_u32() }
+@inline
+priv fn Ppmd.next_of(p: Ppmd, s: u64) -> u64 { p.g32(s + 2) }
+
+priv fn Ppmd.copy_state(mut p: Ppmd, from: u64, to: u64) { for i in 0..STATE { p.mem[to + i] = p.mem[from + i] } }
+
+priv fn Ppmd.swap(mut p: Ppmd, a: u64, b: u64) {
+    for i in 0..STATE {
+        let v = p.mem[a + i]
+        p.mem[a + i] = p.mem[b + i]
+        p.mem[b + i] = v
+    }
+}
+
+priv fn Ppmd.copy_units(mut p: Ppmd, from: u64, to: u64, n: u64) { for i in 0..n * UNIT { p.mem[to + i] = p.mem[from + i] } }
+
+// The memory.
+
+priv fn Ppmd.give(mut p: Ppmd, at: u64, k: u64) {
+    p.s32(at, p.free[k])
+    p.free[k] = at
+}
+
+priv fn Ppmd.grab(mut p: Ppmd, k: u64) -> u64 {
+    let at = p.free[k]
+    p.free[k] = p.g32(at)
+    at
+}
+
+priv fn Ppmd.give_units(mut p: Ppmd, at: u64, n: u64) {
+    let i = p.size_of[n - 1]
+    if p.units_of[i] != n {
+        i -= 1
+        let k = p.units_of[i]
+        p.give(at + k * UNIT, n - k - 1)
+    }
+    p.give(at, i)
+}
+
+priv fn Ppmd.split(mut p: Ppmd, at: u64, old: u64, new: u64) { p.give_units(at + p.units_of[new] * UNIT, p.units_of[old] - p.units_of[new]) }
+
+/// Joins free pieces that touch. While this runs, a free piece is: 0, its size, the next one.
+priv fn Ppmd.join_free(mut p: Ppmd) {
+    p.glue = 255
+    // Where the unused middle starts, no free piece may seem to follow.
+    if p.low_unit != p.high_unit { p.s16(p.low_unit, 1) }
+    let n: u64 = 0
+    for i in 0..SIZES {
+        let next = p.free[i]
+        p.free[i] = 0
+        while next != 0 {
+            let node = next
+            next = p.g32(node)
+            p.s16(node, 0)
+            p.s16(node + 2, p.units_of[i].to_u32())
+            p.s32(node + 4, n)
+            n = node
+        }
+    }
+    let head = n
+    let before: u64 = 0
+    while n != 0 {
+        let node = n
+        let len = p.g16(node + 2)
+        n = p.g32(node + 4)
+        if len == 0 {
+            if before == 0 { head = n } else { p.s32(before + 4, n) }
+            continue
+        }
+        before = node
+        while true {
+            let other = node + len.to_u64() * UNIT
+            len += p.g16(other + 2)
+            if p.g16(other) != 0 || len >= 0x10000 { break }
+            p.s16(node + 2, len)
+            p.s16(other + 2, 0)
+        }
+    }
+    n = head
+    while n != 0 {
+        let node = n
+        let len = p.g16(node + 2).to_u64()
+        n = p.g32(node + 4)
+        if len == 0 { continue }
+        while len > 128 {
+            p.give(node, SIZES - 1)
+            len -= 128
+            node += 128 * UNIT
+        }
+        p.give_units(node, len)
+    }
+}
+
+/// 0 when there is no memory left.
+priv fn Ppmd.take_rare(mut p: Ppmd, k: u64) -> u64 {
+    if p.glue == 0 {
+        p.join_free()
+        if p.free[k] != 0 { return p.grab(k) }
+    }
+    let i = k
+    while true {
+        i += 1
+        if i == SIZES {
+            let n = p.units_of[k] * UNIT
+            p.glue -= 1
+            if p.units - p.text > n {
+                p.units -= n
+                return p.units
+            }
+            return 0
+        }
+        if p.free[i] != 0 { break }
+    }
+    let at = p.grab(i)
+    p.split(at, i, k)
+    at
+}
+
+priv fn Ppmd.take(mut p: Ppmd, k: u64) -> u64 {
+    if p.free[k] != 0 { return p.grab(k) }
+    let n = p.units_of[k] * UNIT
+    if p.high_unit - p.low_unit >= n {
+        p.low_unit += n
+        return p.low_unit - n
+    }
+    p.take_rare(k)
+}
+
+// The model.
+
+priv fn Ppmd.restart(mut p: Ppmd) {
+    p.free = [0; 38]
+    p.text = 0
+    p.high_unit = p.size
+    p.units = p.size - p.size / 8 / UNIT * 7 * UNIT
+    p.low_unit = p.units
+    p.glue = 0
+    p.fall = p.order
+    p.first_run = 0 - std.num.min(p.order, 12).to_i32() - 1
+    p.run = p.first_run
+    p.success = 0
+    p.high_unit -= UNIT
+    let c = p.high_unit
+    let s = p.low_unit
+    p.low_unit += 128 * UNIT
+    p.least = c
+    p.most = c
+    p.found = s
+    p.s16(c, 256)
+    p.s16(c + 2, 257)
+    p.s32(c + 4, s)
+    p.s32(c + 8, 0)
+    for i in 0..256 {
+        p.mem[s + i * STATE] = i.to_u8()
+        p.mem[s + i * STATE + 1] = 1
+        p.s32(s + i * STATE + 2, 0)
+    }
+    for i in 0..128 { for k in 0..64 { p.bin[64 * i + k] = (BIN_SCALE - BIN_ESC[k & 7] / (i.to_u32() + 2)).to_u16() } }
+    for i in 0..400 {
+        p.see[i] = ((5 * (i / 16) + 10) << 3).to_u16()
+        p.see_shift[i] = 3
+        p.see_count[i] = 4
+    }
+}
+
+priv fn Ppmd.find(p: Ppmd, c: u64, symbol: u8) -> u64 {
+    let s = p.g32(c + 4)
+    while p.mem[s] != symbol { s += STATE }
+    s
+}
+
+/// 0 when there is no memory left.
+priv fn Ppmd.successors(mut p: Ppmd) -> u64 {
+    let c = p.least
+    let up = p.next_of(p.found)
+    let waiting: [u64; 64] = [0; 64]
+    let n: u64 = 0
+    if p.fall != 0 {
+        waiting[0] = p.found
+        n = 1
+    }
+    while p.g32(c + 8) != 0 {
+        c = p.g32(c + 8)
+        let s = if p.g16(c) != 1 { p.find(c, p.mem[p.found]) } else { c + 2 }
+        let next = p.next_of(s)
+        if next != up {
+            c = next
+            if n == 0 { return c }
+            break
+        }
+        waiting[n] = s
+        n += 1
+    }
+    let symbol = p.mem[up]
+    let freq: u32 = 0
+    if p.g16(c) == 1 {
+        freq = p.freq(c + 2)
+    } else {
+        let f = p.freq(p.find(c, symbol)) - 1
+        let rest = p.g16(c + 2) - p.g16(c) - f
+        freq = 1 + (if 2 * f <= rest { if 5 * f > rest { 1u32 } else { 0 } } else { (2 * f + rest - 1) / (2 * rest) + 1 })
+    }
+    while true {
+        let one: u64 = 0
+        if p.high_unit != p.low_unit {
+            p.high_unit -= UNIT
+            one = p.high_unit
+        } else if p.free[0] != 0 {
+            one = p.grab(0)
+        } else {
+            one = p.take_rare(0)
+            if one == 0 { return 0 }
+        }
+        p.s16(one, 1)
+        p.mem[one + 2] = symbol
+        p.mem[one + 3] = freq.to_u8()
+        p.s32(one + 4, up + 1)
+        p.s32(one + 8, c)
+        n -= 1
+        p.s32(waiting[n] + 2, one)
+        c = one
+        if n == 0 { break }
+    }
+    c
+}
+
+@inline
+priv fn yes(b: bool) -> u32 { if b { 1 } else { 0 } }
+
+priv fn Ppmd.update(mut p: Ppmd) {
+    let mc = p.least
+    let found = p.found
+    let freq = p.freq(found)
+    let symbol = p.mem[found]
+    if freq < MOST_FREQ / 4 && p.g32(mc + 8) != 0 {
+        let c = p.g32(mc + 8)
+        if p.g16(c) == 1 {
+            if p.freq(c + 2) < 32 { p.mem[c + 3] += 1 }
+        } else {
+            let s = p.g32(c + 4)
+            if p.mem[s] != symbol {
+                s = p.find(c, symbol)
+                if p.freq(s) >= p.freq(s - STATE) {
+                    p.swap(s, s - STATE)
+                    s -= STATE
+                }
+            }
+            if p.freq(s) < MOST_FREQ - 9 {
+                p.mem[s + 1] += 2
+                p.s16(c + 2, p.g16(c + 2) + 2)
+            }
+        }
+    }
+    if p.fall == 0 {
+        let c = p.successors()
+        if c == 0 { return p.restart() }
+        p.least = c
+        p.most = c
+        p.s32(p.found + 2, c)
+        return
+    }
+    p.mem[p.text] = symbol
+    p.text += 1
+    if p.text >= p.units { return p.restart() }
+    let longest = p.text
+    let shortest = p.next_of(p.found)
+    if shortest == 0 {
+        p.s32(p.found + 2, longest)
+        shortest = p.least
+    } else {
+        if shortest <= longest {
+            shortest = p.successors()
+            if shortest == 0 { return p.restart() }
+        }
+        p.fall -= 1
+        if p.fall == 0 {
+            longest = shortest
+            if p.most != p.least { p.text -= 1 }
+        }
+    }
+    let c = p.most
+    p.least = shortest
+    p.most = shortest
+    if c == mc { return }
+    let ns = p.g16(mc)
+    let f = p.freq(p.found)
+    let rest = p.g16(mc + 2) - ns - (f - 1)
+    while c != mc {
+        let n = p.g16(c)
+        let sum: u32 = 0
+        if n != 1 {
+            if n & 1 == 0 {
+                let units = (n >> 1).to_u64()
+                let i = p.size_of[units - 1]
+                if i != p.size_of[units] {
+                    let to = p.take(i + 1)
+                    if to == 0 { return p.restart() }
+                    let from = p.g32(c + 4)
+                    p.copy_units(from, to, units)
+                    p.give(from, i)
+                    p.s32(c + 4, to)
+                }
+            }
+            sum = p.g16(c + 2)
+            sum += yes(2 * n < ns) + 2 * (yes(4 * n <= ns) & yes(sum <= 8 * n))
+        } else {
+            let s = p.take(0)
+            if s == 0 { return p.restart() }
+            p.copy_state(c + 2, s)
+            let one = p.freq(s)
+            one = if one < MOST_FREQ / 4 - 1 { one << 1 } else { MOST_FREQ - 4 }
+            p.s32(c + 4, s)
+            p.mem[s + 1] = one.to_u8()
+            sum = one + p.esc + yes(ns > 3)
+        }
+        let s = p.g32(c + 4) + n.to_u64() * STATE
+        let cf = 2 * (sum + 6) * f
+        let sf = rest + sum
+        p.mem[s] = symbol
+        p.s16(c, n + 1)
+        p.s32(s + 2, longest)
+        if cf < 6 * sf {
+            cf = 1 + yes(cf > sf) + yes(cf >= 4 * sf)
+            sum += 3
+        } else {
+            cf = 4 + yes(cf >= 9 * sf) + yes(cf >= 12 * sf) + yes(cf >= 15 * sf)
+            sum += cf
+        }
+        p.s16(c + 2, sum)
+        p.mem[s + 1] = cf.to_u8()
+        c = p.g32(c + 8)
+    }
+}
+
+@overflow(wrap)
+priv fn Ppmd.rescale(mut p: Ppmd) {
+    let mc = p.least
+    let stats = p.g32(mc + 4)
+    let s = p.found
+    while s != stats {
+        p.swap(s, s - STATE)
+        s -= STATE
+    }
+    let sum = p.freq(s)
+    let esc = p.g16(mc + 2) - sum
+    let adder = yes(p.fall != 0)
+    sum = (sum + 4 + adder) >> 1
+    p.mem[s + 1] = sum.to_u8()
+    for _ in 1..p.g16(mc) {
+        s += STATE
+        let f = p.freq(s)
+        esc -= f
+        f = (f + adder) >> 1
+        sum += f
+        p.mem[s + 1] = f.to_u8()
+        let t = s
+        while t != stats && f > p.freq(t - STATE) {
+            p.swap(t, t - STATE)
+            t -= STATE
+        }
+    }
+    if p.freq(s) == 0 {
+        let gone: u32 = 0
+        while p.freq(s) == 0 {
+            gone += 1
+            s -= STATE
+        }
+        esc += gone
+        let n = p.g16(mc)
+        let now = n - gone
+        p.s16(mc, now)
+        let old_units = ((n + 1) >> 1).to_u64()
+        if now == 1 {
+            let f = p.freq(stats)
+            while true {
+                esc >>= 1
+                f = (f + 1) >> 1
+                if esc <= 1 { break }
+            }
+            p.copy_state(stats, mc + 2)
+            p.mem[mc + 3] = f.to_u8()
+            p.found = mc + 2
+            p.give(stats, p.size_of[old_units - 1])
+            return
+        }
+        let units = ((now + 1) >> 1).to_u64()
+        let i = p.size_of[old_units - 1]
+        let k = p.size_of[units - 1]
+        if i != k {
+            if p.free[k] != 0 {
+                let to = p.grab(k)
+                p.s32(mc + 4, to)
+                p.copy_units(stats, to, units)
+                p.give(stats, i)
+            } else {
+                p.split(stats, i, k)
+            }
+        }
+    }
+    p.s16(mc + 2, sum + esc - (esc >> 1))
+    p.found = p.g32(mc + 4)
+}
+
+priv fn Ppmd.go_on(mut p: Ppmd) {
+    let next = p.next_of(p.found)
+    if p.fall == 0 && next >= p.units {
+        p.least = next
+        p.most = next
+    } else {
+        p.update()
+    }
+}
+
+// The numbers.
+
+@inline
+priv fn Ppmd.byte(mut i: Input) -> u32 {
+    let v: u32 = if i.at < i.buf.len() { i.buf.byte(i.at).to_u32() } else { 0 }
+    i.at += 1
+    v
+}
+
+/// Reads the start of the numbers.
+pub fn Ppmd.begin(mut p: Ppmd, mut i: Input) fails { Failed } {
+    p.fresh = false
+    p.range = 0xffff_ffff
+    p.code = 0
+    p.low = 0
+    if !p.rar && Ppmd.byte(mut i) != 0 { fail damaged() }
+    for _ in 0..4 { p.code = p.code << 8 | Ppmd.byte(mut i) }
+    if p.code == 0xffff_ffff { fail damaged() }
+}
+
+@inline
+@overflow(wrap)
+priv fn Ppmd.normal(mut p: Ppmd, mut i: Input) {
+    if p.rar {
+        while true {
+            if p.low ^ (p.low + p.range) >= 0x100_0000 {
+                if p.range >= 0x8000 { break }
+                p.range = (0 - p.low) & 0x7fff
+            }
+            p.code = p.code << 8 | Ppmd.byte(mut i)
+            p.range <<= 8
+            p.low <<= 8
+        }
+        return
+    }
+    while p.range < 0x100_0000 {
+        p.code = p.code << 8 | Ppmd.byte(mut i)
+        p.range <<= 8
+    }
+}
+
+/// `p.code` is the distance from the lower end.
+@inline
+@overflow(wrap)
+priv fn Ppmd.decode(mut p: Ppmd, start: u32, size: u32) {
+    let s = start * p.range
+    p.low += s
+    p.code -= s
+    p.range *= size
+}
+
+/// The next byte, or `NO_SYMBOL`.
+priv fn Ppmd.next_turn(mut p: Ppmd) {
+    if p.turn == 0xffff_ffff {
+        p.mask = [0; 256]
+        p.turn = 0
+    }
+    p.turn += 1
+}
+
+@overflow(wrap)
+pub fn Ppmd.symbol(mut p: Ppmd, mut i: Input) -> u64 {
+    let mc = p.least
+    let n = p.g16(mc).to_u64()
+    if n != 1 {
+        let s = p.g32(mc + 4)
+        let sum = p.g16(mc + 2)
+        p.range /= sum
+        if p.range == 0 { return NO_SYMBOL }
+        let count = p.code / p.range
+        let f = p.freq(s)
+        if count < f {
+            p.decode(0, f)
+            p.normal(mut i)
+            p.found = s
+            let symbol = p.mem[s]
+            p.success = yes(2 * f > sum)
+            p.run += p.success.to_i32()
+            p.s16(mc + 2, sum + 4)
+            p.mem[s + 1] = (f + 4).to_u8()
+            if f + 4 > MOST_FREQ { p.rescale() }
+            p.go_on()
+            return symbol.to_u64()
+        }
+        p.success = 0
+        let low = f
+        for _ in 1..n {
+            s += STATE
+            f = p.freq(s)
+            if count < low + f {
+                p.decode(low, f)
+                p.normal(mut i)
+                let symbol = p.mem[s]
+                p.found = s
+                f += 4
+                p.s16(mc + 2, sum + 4)
+                p.mem[s + 1] = f.to_u8()
+                if f > p.freq(s - STATE) {
+                    p.swap(s, s - STATE)
+                    p.found = s - STATE
+                    if f > MOST_FREQ { p.rescale() }
+                }
+                p.go_on()
+                return symbol.to_u64()
+            }
+            low += f
+        }
+        if count >= sum { return NO_SYMBOL }
+        p.decode(low, sum - low)
+        p.next_turn()
+        p.high = high_bit(p.mem[p.found], 3)
+        s = p.g32(mc + 4)
+        for _ in 0..n {
+            p.mask[p.mem[s].to_u64()] = p.turn
+            s += STATE
+        }
+    } else {
+        let s = mc + 2
+        p.high = high_bit(p.mem[p.found], 3)
+        let at = p.success + (if p.run < 0 { 0x20 } else { 0 }) + p.by_states[(p.g16(p.g32(mc + 8)) - 1).to_u64()] + high_bit(p.mem[s], 4) + p.high
+        let place = 64 * (p.freq(s) - 1).to_u64() + at.to_u64()
+        let prob = p.bin[place].to_u32()
+        let size = (p.range >> 14) * prob
+        let less = prob - ((prob + 32) >> 7)
+        if p.code < size {
+            p.bin[place] = (less + 128).to_u16()
+            p.range = size
+            p.normal(mut i)
+            let symbol = p.mem[s]
+            let f = p.freq(s)
+            p.found = s
+            p.success = 1
+            p.run += 1
+            if f < 128 { p.mem[s + 1] = (f + 1).to_u8() }
+            p.go_on()
+            return symbol.to_u64()
+        }
+        p.bin[place] = less.to_u16()
+        p.esc = EXP_ESC[(less >> 10).to_u64()]
+        p.next_turn()
+        p.low += size
+        p.code -= size
+        p.range = if p.rar { (p.range & ~(BIN_SCALE - 1)) - size } else { p.range - size }
+        p.mask[p.mem[s].to_u64()] = p.turn
+        p.success = 0
+    }
+    while true {
+        p.normal(mut i)
+        let c = p.least
+        let masked = p.g16(c)
+        while p.g16(c) == masked {
+            p.fall += 1
+            c = p.g32(c + 8)
+            if c == 0 { return NO_SYMBOL }
+        }
+        p.least = c
+        let stats = p.g32(c + 4)
+        let count = p.g16(c)
+        let high: u32 = 0
+        for k in 0..count.to_u64() { if p.mask[p.mem[stats + k * STATE].to_u64()] != p.turn { high += p.freq(stats + k * STATE) } }
+        let esc: u32 = 1
+        let see: u64 = NONE
+        if count != 256 {
+            let open = count - masked
+            see = 16 * p.see_of[(open - 1).to_u64()]
+                + (yes(open < p.g16(p.g32(c + 8)) - count) + 2 * yes(p.g16(c + 2) < 11 * count) + 4 * yes(masked > open) + p.high).to_u64()
+            let v = p.see[see].to_u32()
+            let r = v >> p.see_shift[see].to_u32()
+            p.see[see] = (v - r).to_u16()
+            esc = r + yes(r == 0)
+        }
+        let sum = esc + high
+        p.range /= sum
+        if p.range == 0 { return NO_SYMBOL }
+        let v = p.code / p.range
+        if v < high {
+            let s = stats
+            let low: u32 = 0
+            let f: u32 = 0
+            while true {
+                if p.mask[p.mem[s].to_u64()] != p.turn {
+                    f = p.freq(s)
+                    if v < low + f { break }
+                    low += f
+                }
+                s += STATE
+            }
+            p.decode(low, f)
+            p.normal(mut i)
+            if see != NONE && p.see_shift[see] < 7 {
+                p.see_count[see] -= 1
+                if p.see_count[see] == 0 {
+                    p.see[see] = p.see[see] << 1
+                    p.see_count[see] = (3u32 << p.see_shift[see].to_u32()).to_u8()
+                    p.see_shift[see] += 1
+                }
+            }
+            p.found = s
+            let symbol = p.mem[s]
+            p.run = p.first_run
+            p.s16(c + 2, p.g16(c + 2) + 4)
+            f = p.freq(s) + 4
+            p.mem[s + 1] = f.to_u8()
+            if f > MOST_FREQ { p.rescale() }
+            p.update()
+            return symbol.to_u64()
+        }
+        if v >= sum { return NO_SYMBOL }
+        p.decode(high, sum - high)
+        if see != NONE { p.see[see] += sum.to_u16() }
+        for k in 0..count.to_u64() { p.mask[p.mem[stats + k * STATE].to_u64()] = p.turn }
+    }
+    NO_SYMBOL
+}
+
+@inline
+priv fn high_bit(symbol: u8, k: u32) -> u32 { if symbol >= 0x40 { 1u32 << k } else { 0 } }
+
+/// The data of a 7z.
+pub fn Ppmd.run(mut p: Ppmd, mut w: Window, mut i: Input) -> Need fails { Failed } {
+    while w.pos < w.limit {
+        if i.at > i.safe() || i.buf.is_empty() { return .Input }
+        if p.fresh { p.begin(mut i)? }
+        let v = p.symbol(mut i)
+        if v == NO_SYMBOL { return .Nothing }
+        w.buf[w.pos] = v.to_u8()
+        w.pos += 1
+        w.known += 1
+    }
+    .Room
+}

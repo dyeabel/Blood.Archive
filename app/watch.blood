@@ -1,0 +1,32 @@
+/// How far a job is, and the wish to stop it. Every thread of a job tells here what it did.
+namespace arc
+
+pub shareable service Watch {
+    /// `n` more bytes of content are done. `false` stops the job.
+    fn moved(n: u64) -> bool;
+}
+
+/// Counts for somebody who looks from another thread.
+pub struct Counter {
+    pub done: std.sync.Atomic<u64>
+    pub stop: std.sync.Atomic<bool>
+}
+
+pub fn Counter.new() -> Counter { Counter { done: std.sync.Atomic.new(0u64), stop: std.sync.Atomic.new(false) } }
+
+pub layer Watch.Count(c: std.sync.Shared<Counter>): Watch {
+    fn moved(n: u64) -> bool {
+        c.with({ x =>
+            if n > 0 { let _ = x.done.fetch_add(n, .Relaxed) }
+            !x.stop.load(.Relaxed)
+        })
+    }
+}
+
+pub layer Watch.Nobody: Watch {
+    fn moved(_n: u64) -> bool { true }
+}
+
+pub fn step(n: u64) needs { Watch } fails { Failed } {
+    if !Watch.moved(n) { fail Failed { message: "cancelled" } }
+}

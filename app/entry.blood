@@ -1,0 +1,96 @@
+/// What the readers tell about the content of an archive.
+namespace arc
+
+/// For a size or a place that nobody knows.
+pub const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// How the data of an entry is encrypted.
+@derive(Copy, Eq, Show)
+pub enum Lock {
+    None
+    /// The old encryption of ZIP, and the byte that a right password gives.
+    Classic { check: u8 }
+    /// AES of ZIP.
+    Aes { strength: u64 }
+    /// The whole stream that the entry is in.
+    Stream
+}
+
+pub struct Entry {
+    pub name: str
+    /// `NONE` when only unpacking tells it.
+    pub size: u64 = 0
+    pub packed: u64 = 0
+    pub folder: bool = false
+    pub link: bool = false
+    /// Where a link leads. A hard link repeats a file that comes earlier in the archive.
+    pub target: str = ""
+    pub hard: bool = false
+    pub modified: Option<std.time.Timestamp> = .None
+    pub crc: Option<u32> = .None
+    /// As the format stores them.
+    pub attributes: Option<u32> = .None
+    /// Why it cannot be extracted; empty when it can.
+    pub problem: str = ""
+    pub method: Method = .Stored
+    pub lock: Lock = .None
+    /// Where its data is in the file, for ZIP its header.
+    pub at: u64 = 0
+    /// Data that is in several places.
+    pub parts: Vec<(u64, u64)> = []
+    /// The stream that it shares with others, and where it starts in what comes out of it.
+    pub stream: u64 = NONE
+    pub offset: u64 = 0
+}
+
+pub fn u16_at(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+pub fn u32_at(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+pub fn u64_at(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+
+/// Windows counts 100 ns from 1601.
+pub fn from_filetime(t: u64) -> Option<std.time.Timestamp> {
+    let epoch: u64 = 116_444_736_000_000_000
+    if t < epoch || t - epoch > 90_000_000_000_000_000 { return .None }
+    .Some(std.time.Timestamp { ns: ((t - epoch) * 100).to_i64() })
+}
+
+pub fn to_filetime(t: std.time.Timestamp) -> u64 { (t.ns / 100 + 116_444_736_000_000_000).to_u64() }
+
+priv fn as_utc(d: std.time.DateTime) -> i64 {
+    let seconds = d.time.hour.to_i64() * 3600 + d.time.minute.to_i64() * 60 + d.time.second.to_i64()
+    std.time.days_from_civil(d.date) * 86_400 + seconds
+}
+
+/// ZIP stores the local time, in steps of two seconds.
+pub fn from_dos(date: u64, time: u64) -> Option<std.time.Timestamp> needs { std.sys.Clock } {
+    let .Some(month) = std.time.Month.check(((date >> 5) & 15).to_u8()) else { return .None }
+    let .Some(number) = std.time.Day.check((date & 31).to_u8()) else { return .None }
+    let day = std.time.date(1980 + (date >> 9).to_i32(), month, number) catch { _ => return .None }
+    let local = std.time.days_from_civil(day) * 86_400 + ((time >> 11) * 3600 + ((time >> 5) & 63) * 60 + (time & 31) * 2).to_i64()
+    let utc = local
+    // The second round matters only near a change of the clocks.
+    for _ in 0..2 {
+        let shown = std.time.local(std.time.Timestamp { ns: utc * 1_000_000_000 }) catch { _ => return .None }
+        utc += local - as_utc(shown)
+    }
+    .Some(std.time.Timestamp { ns: utc * 1_000_000_000 })
+}
+
+/// The date and the time for a ZIP.
+pub fn to_dos(t: std.time.Timestamp) -> (u64, u64) needs { std.sys.Clock } {
+    let d = std.time.local(t) catch { _ => return (33, 0) }
+    let year = d.date.year.to_i64()
+    if year < 1980 || year > 2107 { return (33, 0) }
+    let date = ((year - 1980).to_u64() << 9) | (d.date.month.to_u64() << 5) | d.date.day.to_u64()
+    (date, (d.time.hour.to_u64() << 11) | (d.time.minute.to_u64() << 5) | (d.time.second.to_u64() / 2))
+}
+
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `2026-12-29 14:05:09` in the time of this computer.
+pub fn date_text(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let (date, time) = to_dos(t)
+    "${1980 + (date >> 9)}-${two((date >> 5) & 15)}-${two(date & 31)} ${two(time >> 11)}:${two((time >> 5) & 63)}:${two((time & 31) * 2)}"
+}

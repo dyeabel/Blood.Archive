@@ -1,0 +1,75 @@
+/// Changing a TAR: entries that stay are copied with their headers as they are.
+namespace arc
+
+pub struct TarCopy {
+    w: TarWalk
+    /// For each entry: its new name; an empty one leaves it out.
+    names: Vec<Option<str>>
+    /// Where the targets of hard links went.
+    moved: Map<str, str>
+    k: u64 = 0
+    open: bool = false
+    pad: u64 = 0
+}
+
+pub fn TarCopy.new(d: Disk, f: Format, move names: Vec<Option<str>>, move moved: Map<str, str>) -> TarCopy fails { Failed } {
+    let w = TarWalk.open(d, f)?
+    w.keep = true
+    TarCopy { w: move w, names, moved }
+}
+
+/// Appends the next piece; `false` at the end of the old archive.
+pub fn TarCopy.more(mut c: TarCopy, d: Disk, mut out: std.bytes.Bytes) -> bool needs { Watch, std.sys.Fs } fails { Failed } {
+    let limit = out.len() + CHUNK
+    while out.len() < limit {
+        if c.open {
+            if c.w.r.left > 0 {
+                c.w.r.next(d)?
+                let n = c.w.r.piece().len()
+                out.push_bytes(c.w.r.piece())
+                c.w.r.used(n)
+                continue
+            }
+            out.resize(out.len() + c.pad, 0)
+            c.open = false
+        }
+        let .Some(e) = c.w.next(d)? else { return false }
+        let name = c.names[c.k].clone()
+        c.k += 1
+        if name is .Some(n) && n.is_empty() { continue }
+        let target: Option<str> = if e.hard { match try c.moved.get(e.target) { .Ok(t) => .Some(t.clone()), .Err(_) => .None } } else { .None }
+        if target is .Some(t) && t.is_empty() {
+            fail Failed { message: "${printable(e.name)} is a link to ${printable(e.target)} and would lose its content" }
+        }
+        if name is .None && target is .None { out.push_bytes(c.w.raw) } else { c.renamed(mut out, e, name, target) }
+        c.open = true
+        c.pad = (512 - e.size % 512) % 512
+    }
+    true
+}
+
+/// The header with other names. Notes about anything else stay.
+priv fn TarCopy.renamed(c: TarCopy, mut out: std.bytes.Bytes, e: Entry, name: Option<str>, target: Option<str>) {
+    let note = c.w.notes.clone()
+    let path = name ?? e.name.clone()
+    if e.folder && !path.ends_with("/") { path = "$path/" }
+    push_note(mut note, "path", path)
+    let link = target ?? e.target.clone()
+    if e.link { push_note(mut note, "linkpath", link) }
+    let b: [u8; 512] = [0; 512]
+    let raw = c.w.raw.view_of()
+    let from = raw.len() - 512
+    for i in 0..512 { b[i] = raw[from + i] }
+    let head = std.bytes.Bytes.new()
+    tar_note(mut head, note)
+    out.push_bytes(head)
+    let n = std.bytes.of_str(path)
+    for i in 0..100 { b[i] = if i < n.len() { n[i] } else { 0 } }
+    if b[262] == 0 { for i in 345..500 { b[i] = 0 } }
+    if e.link {
+        let l = std.bytes.of_str(link)
+        for i in 0..100 { b[157 + i] = if i < l.len() { l[i] } else { 0 } }
+    }
+    tar_seal(mut b)
+    out.push_bytes(b)
+}

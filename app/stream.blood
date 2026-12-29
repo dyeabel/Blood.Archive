@@ -1,0 +1,421 @@
+/// Reading packed data piece by piece. Only a small input buffer and the window that matches can refer to
+/// are in memory, never the whole archive or a whole file.
+namespace arc
+
+/// More than most decoders read between two looks at `Input.at`.
+priv const MARGIN: u64 = 1024
+priv const INPUT: u64 = 65_536
+/// The most new data in one piece.
+priv const PIECE: u64 = 262_144
+/// Copies may write this far past their end, over data that is older than the dictionary.
+pub const SLACK: u64 = 4096
+
+/// Where packed data is in the archive, and how to take its encryption off.
+pub struct Feed {
+    /// (offset, length) of the parts that follow each other.
+    pub parts: Vec<(u64, u64)>
+    pub crypt: Option<Crypt> = .None
+    /// How much is left without the padding of the encryption.
+    pub len: u64 = std.u64.MAX
+}
+
+pub fn Feed.plain(at: u64, len: u64) -> Feed { Feed { parts: [(at, len)] } }
+
+/// Packed data on its way into a decoder.
+pub struct Input {
+    pub buf: std.bytes.Bytes
+    /// The next byte to use.
+    pub at: u64 = 0
+    /// How many bytes of `buf` come from the file; behind the last ones there are zeros.
+    pub real: u64 = 0
+    feed: Feed
+    /// The part that is read now.
+    part: u64 = 0
+    /// Bytes that are still only in the file.
+    left: u64 = 0
+    margin: u64 = MARGIN
+    chunk: u64 = INPUT
+}
+
+pub fn Input.new() -> Input { Input { buf: std.bytes.Bytes.new(), feed: Feed.plain(0, 0) } }
+
+/// `margin` is what the decoder may read in one step.
+pub fn Input.start(mut i: Input, move feed: Feed, margin: u64) {
+    i.buf.clear()
+    i.at = 0
+    i.real = 0
+    i.part = 0
+    i.left = 0
+    for p in feed.parts { i.left += p.1 }
+    i.feed = move feed
+    i.margin = margin
+    i.chunk = std.num.max(INPUT, (margin * 2 + 15) & ~15u64)
+}
+
+/// Data that is in memory already.
+pub fn Input.load(mut i: Input, b: [u8]) {
+    i.start(Feed.plain(0, 0), MARGIN)
+    i.buf.push_bytes(b)
+    i.real = b.len()
+    i.buf.resize(i.real + MARGIN, 0)
+}
+
+/// A decoder may take its next step while `at` is not above this. The bits that a decoder has read ahead
+/// may come from the zeros.
+@inline
+pub fn Input.safe(i: Input) -> u64 {
+    if i.left == 0 { i.real + 16 } else if i.real > i.margin { i.real - i.margin } else { 0 }
+}
+
+pub fn Input.fill(mut i: Input, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    if i.left == 0 && i.buf.len() > i.real { fail Failed { message: "the packed data ends too early" } }
+    let used = std.num.min(i.at, i.real)
+    i.buf.truncate(i.real)
+    i.buf.consume(used)
+    i.at -= used
+    i.real -= used
+    while i.left > 0 && i.real < i.chunk {
+        // Whole blocks of the encryption, also where one part ends and the next one starts.
+        let want = std.num.min(i.left, i.chunk)
+        let got: u64 = 0
+        while got < want {
+            let (at, len) = i.feed.parts[i.part]
+            let n = std.num.min(len, want - got)
+            // A place that is not stored holds zeros.
+            if at == NONE {
+                i.buf.resize(i.buf.len() + n, 0)
+            } else if at > d.size() || n > d.size() - at || d.read(at, n, mut i.buf)? < n {
+                fail ends_early()
+            }
+            got += n
+            i.feed.parts[i.part] = (if at == NONE { NONE } else { at + n }, len - n)
+            if n == len { i.part += 1 }
+        }
+        i.left -= got
+        if i.feed.crypt is .Some(_) { i.uncrypt(got) }
+        let keep = std.num.min(got, i.feed.len)
+        if i.feed.len != std.u64.MAX { i.feed.len -= keep }
+        i.real += keep
+        i.buf.truncate(i.real)
+    }
+    if i.left == 0 { i.buf.resize(i.real + std.num.min(i.margin, MARGIN), 0) }
+}
+
+priv fn Input.uncrypt(mut i: Input, n: u64) {
+    let c = std.mem.replace(mut i.feed.crypt, Option.None)
+    if c is .Some(x) {
+        let y = move x
+        let end = i.buf.len()
+        y.undo(mut i.buf.slice_mut(end - n, end))
+        i.feed.crypt = .Some(y)
+    }
+}
+
+/// Makes sure that `n` bytes can be read at `at`, unless the data ends before.
+pub fn Input.want(mut i: Input, d: Disk, n: u64) needs { Watch, std.sys.Fs } fails { Failed } {
+    if i.left > 0 && i.at + n > i.real { i.fill(d)? }
+}
+
+/// The last unpacked bytes, in a ring that grows up to the size of the dictionary.
+pub struct Window {
+    pub buf: Vec<u8>
+    pub pos: u64 = 0
+    /// Decoding stops here, so that the new data can be used before it is overwritten.
+    pub limit: u64 = 0
+    pub dict: u64 = 0
+    /// How many bytes matches can refer to.
+    pub known: u64 = 0
+    /// The rest of a match that did not fit below `limit`.
+    pub copy_len: u64 = 0
+    pub copy_dist: u64 = 0
+}
+
+pub fn Window.new() -> Window { Window { buf: [] } }
+
+pub fn Window.start(mut w: Window, dict: u64) {
+    w.pos = 0
+    w.limit = 0
+    w.dict = dict
+    w.known = 0
+    w.copy_len = 0
+}
+
+/// A later part of a file may need more of the past. What waits in the ring keeps its place.
+pub fn Window.widen(mut w: Window, dict: u64) { if dict > w.dict { w.dict = dict } }
+
+/// Makes room for the next piece; everything before must have been used. `want` is what is still to come.
+pub fn Window.make_room(mut w: Window, want: u64) {
+    let full = w.dict + SLACK
+    if w.pos >= full {
+        w.pos = 0
+    } else if w.pos >= w.buf.len() {
+        let more = std.num.max(w.pos, PIECE)
+        let len = std.num.min(full, w.pos + std.num.min(more, std.num.max(want, 1)))
+        w.buf.resize_u8(len, 0)
+    }
+    w.limit = std.num.min(std.num.min(w.buf.len(), full), w.pos + PIECE)
+}
+
+/// Repeats `len` bytes from `dist` back, as far as they fit.
+pub fn Window.repeat(mut w: Window, dist: u64, len: u64) {
+    let n = std.num.min(len, w.limit - w.pos)
+    w.copy_len = len - n
+    w.copy_dist = dist
+    let ring = w.dict + SLACK
+    repeat(mut w.buf.view_of_mut(), ring, w.pos, dist, n)
+    w.pos += n
+    w.known += n
+}
+
+/// Copies `n` bytes from `dist` back to `pos`, in a ring of `ring` bytes. Up to 31 bytes behind them may change.
+@inline
+@overflow(wrap)
+pub fn repeat(mut dst: [u8], ring: u64, pos: u64, dist: u64, n: u64) {
+    let at = pos
+    let end = pos + n
+    if dist <= pos && dist >= 16 && end + 32 <= dst.len() {
+        let from = pos - dist
+        while at < end {
+            std.simd.u8x16.store(std.simd.u8x16.load(dst, from), mut dst, at)
+            at += 16
+            from += 16
+        }
+        return
+    }
+    repeat_slowly(mut dst, ring, at, dist, end)
+}
+
+@overflow(wrap)
+priv fn repeat_slowly(mut dst: [u8], ring: u64, pos: u64, dist: u64, end: u64) {
+    let at = pos
+    let from = if dist <= pos { pos - dist } else { pos + ring - dist }
+    if dist == 1 && pos > 0 {
+        let same = dst[pos - 1]
+        std.slice.fill(mut dst[pos..end], same)
+        return
+    }
+    while at < end {
+        dst[at] = dst[from]
+        at += 1
+        from += 1
+        if from == ring { from = 0 }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Need { Input, Room, Nothing }
+
+@derive(Copy, Eq, Show)
+pub enum Method { Stored, Deflate, Deflate64, Bzip2, Lzma, Lzma2, Zstd, Gzip, Xz, Ppmd }
+
+/// One packed stream and what comes out of it. It is reused, so many small files share the buffers.
+pub struct Unpacker {
+    input: Input
+    window: Window
+    method: Method = .Stored
+    inflate: Inflate
+    lzma: Lzma
+    bzip2: Bzip2
+    ppmd: Ppmd
+    zstd: std.compress.zstd.Decoder
+    /// Unpacked bytes that are still to come; `std.u64.MAX` when nobody knows.
+    left: u64 = 0
+    /// Where the data that was not used yet starts in the window.
+    start: u64 = 0
+    /// Gzip and XZ: the parts of the file with their checksums.
+    frame: Frame
+    ended: bool = false
+    /// LZMA whose properties are still to be read.
+    headless: bool = false
+}
+
+pub fn Unpacker.new() -> Unpacker {
+    Unpacker {
+        input: Input.new(), window: Window.new(), inflate: Inflate.new(), lzma: Lzma.new(), bzip2: Bzip2.new(),
+        zstd: std.compress.zstd.Decoder.new(), frame: Frame.new(), ppmd: Ppmd.new(),
+    }
+}
+
+/// Takes the place of one that is lent out.
+pub fn Unpacker.none() -> Unpacker { Unpacker.new() }
+
+/// Whether `jump` works: the data is stored and not encrypted.
+pub fn Unpacker.can_jump(u: Unpacker) -> bool { u.method is .Stored && u.input.feed.crypt is .None }
+
+/// Goes over `n` bytes without reading them.
+pub fn Unpacker.jump(mut u: Unpacker, n: u64) fails { Failed } {
+    let here = std.num.min(n, u.input.real - u.input.at)
+    u.input.at += here
+    let more = n - here
+    if more == 0 { return }
+    if more > u.input.left { fail Failed { message: "the archive ends too early" } }
+    if u.left != std.u64.MAX { u.left -= more }
+    u.input.left -= more
+    while more > 0 {
+        let (at, len) = u.input.feed.parts[u.input.part]
+        let k = std.num.min(len, more)
+        u.input.feed.parts[u.input.part] = (at + k, len - k)
+        if k == len { u.input.part += 1 }
+        more -= k
+    }
+    u.input.buf.clear()
+    u.input.at = 0
+    u.input.real = 0
+}
+
+pub const NO_PROPS: [u8; 1] = [0]
+
+/// `size` is the unpacked size, `NONE` when nobody knows it. `props` what the format stores for LZMA (5 bytes) or LZMA2 (1 byte).
+pub fn Unpacker.open(mut u: Unpacker, method: Method, move feed: Feed, size: u64, props: [u8]) fails { Failed } {
+    u.input.start(move feed, if method is .Bzip2 { BZ_BLOCK } else { MARGIN })
+    u.method = method
+    u.left = size
+    u.start = 0
+    u.ended = false
+    u.frame.filtered = false
+    u.headless = method is .Lzma && props.len() < 5
+    let dict: u64 = match method {
+        .Stored | .Zstd => 0,
+        .Bzip2 => { u.bzip2.start(); 0 },
+        .Deflate => { u.inflate.start(false); 32_768 },
+        .Deflate64 => { u.inflate.start(true); 65_536 },
+        .Gzip | .Xz => { u.frame.start(); 32_768 },
+        // A ZIP stores them in front of the data, where they may be encrypted.
+        .Lzma => if props.len() < 5 { 0 } else { u.lzma.start(props, size)? },
+        .Lzma2 => u.lzma.start2(props)?,
+        .Ppmd => {
+            if props.len() != 5 || props[0] < 2 || props[0] > 64 || u32_at(props, 1) < 2048 { fail damaged() }
+            if u32_at(props, 1) > 2_147_483_648 { fail Failed { message: "unpacking needs more than 2 GB of memory" } }
+            u.ppmd.start(props[0].to_u64(), u32_at(props, 1), false)
+            65_536
+        },
+    }
+    if method is .Zstd {
+        u.zstd = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, 2_147_483_648))
+    }
+    // No match reaches further back than the start of the data.
+    u.window.start(std.num.min(dict, size))
+}
+
+/// The unpacked data that waits to be used.
+pub fn Unpacker.piece(u: Unpacker) -> [u8] from { u } {
+    if u.method is .Stored { u.input.buf.view_range(u.input.at, u.input.real) } else if u.frame.filtered { u.frame.plain.view_range(u.frame.used, u.frame.plain.len()) } else { u.window.buf.view_range(u.start, u.window.pos) }
+}
+
+pub fn Unpacker.used(mut u: Unpacker, n: u64) {
+    if u.method is .Stored { u.input.at += n } else if u.frame.filtered { u.frame.used += n } else { u.start += n }
+}
+
+/// Unpacks the next piece; it is empty at the end of the data. The one before must be used up.
+pub fn Unpacker.next(mut u: Unpacker, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    if u.method is .Stored {
+        if u.input.left > 0 || u.input.buf.is_empty() { u.input.fill(d)? }
+        u.count(u.input.real - u.input.at)?
+        return
+    }
+    if u.method is .Zstd { return u.next_zstd(d)? }
+    if u.headless { u.lzma_head(d)? }
+    if u.frame.filtered { return u.next_filtered(d)? }
+    if u.start == u.window.pos { u.window.make_room(u.left) }
+    u.start = u.window.pos
+    if u.method is .Ppmd {
+        // Only the size says where the data ends.
+        if u.left == 0 { u.ended = true; return }
+        u.window.limit = std.num.min(u.window.limit, u.window.pos + std.num.min(u.left, 1u64 << 40))
+    }
+    u.frame.from = u.start
+    while true {
+        let need = match u.method {
+            .Deflate | .Deflate64 => u.inflate.run(mut u.window, mut u.input)?,
+            .Ppmd => u.ppmd.run(mut u.window, mut u.input)?,
+            .Bzip2 => u.bzip2.run(mut u.window, mut u.input)?,
+            .Gzip | .Xz => u.run_frame(d)?,
+            _ => u.lzma.run(mut u.window, mut u.input)?,
+        }
+        match need {
+            .Input => u.input.fill(d)?,
+            .Room => break,
+            .Nothing => { u.ended = true; break },
+        }
+    }
+    if u.frame.filtered { return u.start_filtered()? }
+    u.count(u.window.pos - u.start)?
+}
+
+/// A version, the length of the properties and the properties.
+priv fn Unpacker.lzma_head(mut u: Unpacker, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    u.input.fill(d)?
+    if u.input.real < 9 || u16_at(u.input.buf.view_of(), 2) != 5 { fail damaged() }
+    let dict = u.lzma.start(u.input.buf.view_range(4, 9), u.left)?
+    u.input.at = 9
+    u.window.start(std.num.min(dict, u.left))
+    u.headless = false
+}
+
+/// Takes `n` new bytes from what the archive says that there are.
+pub fn Unpacker.count(mut u: Unpacker, n: u64) fails { Failed } {
+    if u.left == std.u64.MAX { return }
+    if n > u.left { fail too_much() }
+    u.left -= n
+    let last = if u.method is .Stored { n == 0 } else { u.ended }
+    if last && u.left > 0 { fail Failed { message: "the packed data ends too early" } }
+}
+
+/// The Zstandard decoder keeps a window of its own and gives the data in small steps.
+priv fn Unpacker.next_zstd(mut u: Unpacker, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    u.window.buf.clear()
+    u.start = 0
+    u.window.pos = 0
+    while u.window.buf.is_empty() && !u.ended {
+        if u.input.at >= u.input.real {
+            if u.input.left == 0 && !u.input.buf.is_empty() {
+                let _ = u.zstd.finish_reuse(mut u.window.buf) catch { e => fail zstd_failed(e) }
+                u.ended = true
+                break
+            }
+            u.input.fill(d)?
+        }
+        let chunk = u.input.buf.view_range(u.input.at, u.input.real)
+        let (used, _) = u.zstd.push_bounded(chunk, PIECE, mut u.window.buf) catch { e => fail zstd_failed(e) }
+        u.input.at += used
+    }
+    u.window.pos = u.window.buf.len()
+    u.count(u.window.pos)?
+}
+
+priv fn zstd_failed(e: std.compress.zstd.Error) -> Failed {
+    match e {
+        .ChecksumMismatch => bad_sum(),
+        .Truncated => Failed { message: "the packed data ends too early" },
+        .WindowTooLarge => Failed { message: "its dictionary is too large" },
+        .UnsupportedDict | .DictMismatch => Failed { message: "it needs a dictionary that is not here" },
+        _ => damaged(),
+    }
+}
+
+/// Whether the stream ends where its size says, and whether the password was right.
+pub fn Unpacker.finish(mut u: Unpacker, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    while !u.at_end() {
+        u.next(d)?
+        let n = u.piece().len()
+        if n == 0 && u.at_end() { break }
+        u.used(n)
+    }
+    let tag: Option<[u8; 20]> = if u.input.feed.crypt is .Some(c) && c.mac is .Some(_) { .Some([0; 20]) } else { .None }
+    if tag is .None { return }
+    // The checksum of an encrypted file covers all packed data, also what the decoder did not need.
+    while u.input.left > 0 {
+        u.input.at = u.input.real
+        u.input.fill(d)?
+    }
+    if u.input.feed.crypt is .Some(c) && c.mac is .Some(m) {
+        let sum = m.finish()
+        for i in 0..c.tag.len() { if sum[i] != c.tag[i] { fail bad_sum() } }
+    }
+}
+
+priv fn Unpacker.at_end(u: Unpacker) -> bool { if u.method is .Stored { u.left == 0 || (u.left == std.u64.MAX && u.input.left == 0) } else { u.ended } }
+
+priv fn too_much() -> Failed { Failed { message: "more data than the archive says" } }
+
+pub fn damaged() -> Failed { Failed { message: "the packed data is damaged" } }

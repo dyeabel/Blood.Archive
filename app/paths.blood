@@ -1,0 +1,40 @@
+/// Sizes and names that people type.
+namespace arc
+
+/// `25M`, `4G`, `700KB` or plain bytes.
+pub fn size_of(text: str) -> u64 fails { Failed } {
+    let t = std.text.ascii_lower_str(text.trim())
+    if t.ends_with("b") { t = t[0..t.len() - 1].clone() }
+    let unit: u64 = if t.ends_with("k") { 1024 } else if t.ends_with("m") { 1_048_576 } else if t.ends_with("g") { 1_073_741_824 } else { 1 }
+    if unit > 1 { t = t[0..t.len() - 1].clone() }
+    let n: u64 = 0
+    if t.is_empty() || t.len() > 12 { fail Failed { message: "use a size such as 25M or 4G" } }
+    for i in 0..t.len() {
+        if t.byte(i) < '0' || t.byte(i) > '9' { fail Failed { message: "use a size such as 25M or 4G" } }
+        n = n * 10 + (t.byte(i) - '0').to_u64()
+    }
+    if n > std.u64.MAX / unit { fail Failed { message: "use a size such as 25M or 4G" } }
+    n * unit
+}
+
+/// `name` in the folder of `archive`.
+pub fn beside(archive: str, name: str) -> str {
+    let end = archive.len()
+    while end > 0 && archive.byte(end - 1) != '/' && archive.byte(end - 1) != '\\' && archive.byte(end - 1) != ':' { end -= 1 }
+    let out = "${archive[0..end]}$name"
+    if out.is_empty() { "." } else { out }
+}
+
+/// The name of the archive without its extension.
+pub fn folder_name(archive: str) -> str {
+    let start = archive.len()
+    while start > 0 && archive.byte(start - 1) != '/' && archive.byte(start - 1) != '\\' && archive.byte(start - 1) != ':' { start -= 1 }
+    let name = archive[start..archive.len()].clone()
+    if part_of(name) is .Some((whole, _)) { name = whole }
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) != '.' { end -= 1 }
+    if end < 2 { return "$name extracted" }
+    let short = name[0..end - 1].clone()
+    let low = std.text.ascii_lower_str(short)
+    if low.ends_with(".tar") && low.len() > 4 { short[0..short.len() - 4].clone() } else { short }
+}

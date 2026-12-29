@@ -1,0 +1,179 @@
+/// Looks for earlier copies of the data at a position: chains of positions whose first four bytes hash alike.
+namespace arc
+
+pub struct Finder {
+    /// The last position + 1 for each hash, 0 for none.
+    head: Vec<u32>
+    /// The position before + 1 with the same hash, in a ring.
+    prev: Vec<u32>
+    mask: u64
+    shift: u32
+    /// How many candidates to try, and the length that is good enough to stop.
+    pub depth: u64
+    pub nice: u64
+}
+
+@derive(Copy)
+pub struct Found { pub len: u64, pub dist: u64 }
+
+/// For `size` bytes of data and matches up to `window` back, which is a power of two.
+pub fn Finder.new(size: u64, window: u64, depth: u64, nice: u64) -> Finder {
+    let bits: u64 = 10
+    while bits < 20 && (1u64 << bits) < size { bits += 1 }
+    let ring: u64 = 1024
+    while ring < window && ring < size { ring *= 2 }
+    Finder { head: Vec.filled(1u64 << bits, 0u32), prev: Vec.filled(ring, 0u32), mask: ring - 1, shift: (32 - bits).to_u32(), depth, nice }
+}
+
+/// Remembers position `at`; four bytes must follow.
+@inline
+@overflow(wrap)
+pub fn Finder.add(mut f: Finder, data: [u8], at: u64) {
+    let h = ((std.bytes.load_u32_le(data, at) * 0x9e37_79b1) >> f.shift).to_u64()
+    f.prev[at & f.mask] = f.head[h]
+    f.head[h] = (at + 1).to_u32()
+}
+
+/// The last position + 1 whose hash is the same, or 0.
+@inline
+@overflow(wrap)
+pub fn Finder.last(f: Finder, data: [u8], at: u64) -> u64 {
+    f.head[((std.bytes.load_u32_le(data, at) * 0x9e37_79b1) >> f.shift).to_u64()].to_u64()
+}
+
+/// How many bytes at `a` and `b` are the same, up to `most`. `b` is after `a`.
+@inline
+@overflow(wrap)
+pub fn same(data: [u8], a: u64, b: u64, most: u64) -> u64 {
+    let n: u64 = 0
+    while n + 8 <= most {
+        let x = std.bytes.load_u64_le(data, a + n) ^ std.bytes.load_u64_le(data, b + n)
+        if x != 0 { return n + (x.trailing_zeros() >> 3) }
+        n += 8
+    }
+    while n < most && data[a + n] == data[b + n] { n += 1 }
+    n
+}
+
+/// Remembers `at` and finds the longest match that is longer than `longer`; its length is 0 if there is none.
+/// `depth` is how many candidates to try.
+@overflow(wrap)
+pub fn Finder.find(mut f: Finder, data: [u8], at: u64, most: u64, longer: u64, depth: u64) -> Found {
+    let best = Found { len: 0, dist: 0 }
+    let len = std.num.max(longer, 3)
+    let h = ((std.bytes.load_u32_le(data, at) * 0x9e37_79b1) >> f.shift).to_u64()
+    let next = f.head[h].to_u64()
+    f.prev[at & f.mask] = next.to_u32()
+    f.head[h] = (at + 1).to_u32()
+    if len >= most { return best }
+    let tail = std.bytes.load_u32_le(data, at + len - 3)
+    let left = depth
+    while next != 0 && left > 0 {
+        let from = next - 1
+        if at - from > f.mask { break }
+        if std.bytes.load_u32_le(data, from + len - 3) == tail {
+            let n = same(data, from, at, most)
+            if n > len {
+                len = n
+                best = Found { len: n, dist: at - from }
+                if n >= f.nice || n >= most { break }
+                tail = std.bytes.load_u32_le(data, at + len - 3)
+            }
+        }
+        next = f.prev[from & f.mask].to_u64()
+        left -= 1
+    }
+    best
+}
+
+/// Short matches for LZMA, which can use lengths of 2 and 3: the last position + 1 of each pair and triple.
+pub struct Short { pairs: Vec<u32>, triples: Vec<u32> }
+
+pub fn Short.new() -> Short { Short { pairs: Vec.filled(65_536, 0u32), triples: Vec.filled(65_536, 0u32) } }
+
+@inline
+@overflow(wrap)
+priv fn triple(four: u32) -> u64 { (((four & 0xff_ffff) * 0x9e37_79b1) >> 16).to_u64() }
+
+@inline
+@overflow(wrap)
+pub fn Short.add(mut s: Short, data: [u8], at: u64) {
+    let four = std.bytes.load_u32_le(data, at)
+    s.pairs[(four & 0xffff).to_u64()] = (at + 1).to_u32()
+    s.triples[triple(four)] = (at + 1).to_u32()
+}
+
+/// Remembers `at` and collects the nearest match of each length, the shortest first.
+@overflow(wrap)
+pub fn Finder.all(mut f: Finder, mut s: Short, data: [u8], at: u64, most: u64, mut found: Vec<Found>) {
+    found.clear()
+    let four = std.bytes.load_u32_le(data, at)
+    let pair = s.pairs[(four & 0xffff).to_u64()].to_u64()
+    let three = s.triples[triple(four)].to_u64()
+    s.add(data, at)
+    let len: u64 = 1
+    if pair != 0 && at - pair < f.mask {
+        let n = same(data, pair - 1, at, most)
+        if n > len {
+            len = n
+            found.push(Found { len: n, dist: at + 1 - pair })
+        }
+    }
+    if three != 0 && at - three < f.mask && len < most {
+        let n = same(data, three - 1, at, most)
+        if n > len {
+            len = n
+            found.push(Found { len: n, dist: at + 1 - three })
+        }
+    }
+    let h = ((four * 0x9e37_79b1) >> f.shift).to_u64()
+    let next = f.head[h].to_u64()
+    f.prev[at & f.mask] = next.to_u32()
+    f.head[h] = (at + 1).to_u32()
+    let left = f.depth
+    while next != 0 && left > 0 && len < f.nice && len < most {
+        let from = next - 1
+        if at - from >= f.mask { return }
+        if data[from + len] == data[at + len] {
+            let n = same(data, from, at, most)
+            if n > len {
+                len = n
+                found.push(Found { len: n, dist: at - from })
+            }
+        }
+        next = f.prev[from & f.mask].to_u64()
+        left -= 1
+    }
+}
+
+test "LZMA2 comes back: text, noise, repeated noise and zeros" {
+    provide { Watch.Nobody } {
+        let data: Vec<u8> = []
+        let x: u64 = 7
+        for i in 0..400_000 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+            data.push_byte(if i < 90_000 { 'a' + ((i * i / 7) % 13).to_u8() } else if i < 250_000 { (x >> 56).to_u8() } else if i < 350_000 { data[i - 100_001] } else { 0 })
+        }
+        for len in [1u64, 2, 3, 4, 5, 300, 90_001, 250_000, 400_000] {
+            let packed = lzma2(data.view_of()[0..len], 1_048_576, .Normal)?
+            packed.push_byte(0)
+            if len == 400_000 { assert packed.len() < 200_000 }
+            let u = Unpacker.new()
+            u.open(.Lzma2, Feed.plain(0, packed.len()), len, [16])?
+            provide { Watch.Nobody, std.sys.MemFs } {
+                std.sys.Fs.write("/p", packed)?
+                let d = Disk.open("/p")?
+                defer Disk.close(move d)
+                let at: u64 = 0
+                while at < len {
+                    u.next(d)?
+                    let n = u.piece().len()
+                    assert u.piece() == data.view_of()[at..at + n]
+                    u.used(n)
+                    at += n
+                }
+                u.finish(d)?
+            }
+        }
+    }
+}

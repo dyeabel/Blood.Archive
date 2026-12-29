@@ -1,0 +1,334 @@
+/// The window of the archive program.
+namespace arcwin
+
+pub const TITLE: str = "Blood.Archive"
+
+/// What the loop around the window keeps for itself.
+priv struct Hand {
+    data: str
+    temp: str
+    update: str
+    drops: u64 = 0
+    started: u64 = 0
+    looked: u64 = 0
+    quit: bool = false
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    provide { std.Unsafe } { provide { std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows, ui.WindowHost } { start(std.os.args()) } }
+}
+
+priv fn start(all: Vec<str>) -> u8 needs { Desk, ui.WindowHost, Win, Com, arc.Host, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let args: Vec<str> = []
+    let scene = ""
+    let i: u64 = 0
+    while i < all.len() {
+        // The first two are of the user interface, the third shows it with something in it, for pictures.
+        if all[i] is "--headless-render" | "--frames" { i += 2; continue }
+        if all[i] == "--scene" && i + 1 < all.len() { scene = all[i + 1].clone(); i += 2; continue }
+        args.push(all[i].clone())
+        i += 1
+    }
+    let first = if args.is_empty() { "" } else { args[0].clone() }
+    match first {
+        "--apply-update" => { apply_update(); return 0 },
+        "--register" => return if set_menu(true) && set_types(true) { 0 } else { 1 },
+        "--unregister" => return if set_menu(false) && set_types(false) { 0 } else { 1 },
+        x if x == SERVER => {
+            let name = if args.len() > 1 { args[1].clone() } else { "" }
+            let paths = receive(name)
+            if paths.is_empty() { return 0 }
+            args = [name]
+            for p in paths { args.push(p.clone()) }
+        },
+        _ => {},
+    }
+    let s = State { dark: Desk.dark(), processors: std.tasks.Tasks.width() }
+    let temp = std.sys.Env.var_non_empty("TEMP") ?? "C:\\Windows\\Temp"
+    let hand = Hand { data: data_folder(), temp: joined(temp, "Blood.Archive-${Desk.process()}"), update: update_folder() }
+    let saved: Option<str> = try std.sys.Fs.read_text(joined(hand.data, "settings.json"))
+    if saved is .Some(text) { s.load(text) }
+    if s.rar.is_empty() {
+        for p in ["C:\\Program Files\\WinRAR\\Rar.exe", "C:\\Program Files (x86)\\WinRAR\\Rar.exe"] { if (try std.sys.Fs.exists(p)) is .Ok(true) { s.rar = p.clone(); break } }
+    }
+    s.in_menu = has_menu()
+    s.in_types = has_types()
+    if (try std.sys.Fs.exists(s.folder)) is .Ok(false) { s.folder = "" }
+    if scene.is_empty() {
+        clean_up(hand.update)
+        repair()
+    }
+    orders_from(mut s, args)
+    if !scene.is_empty() { show_scene(mut s, scene) }
+    s.wish(.Read)
+    s.wish(.Arrange)
+    if s.updates && !s.quick && scene.is_empty() { s.wish(.Update { asked: false }) }
+    run(mut s, mut hand)
+    let _ = try std.sys.Fs.remove_tree(hand.temp)
+    if s.quick && s.results.any({ r => !r.2 }) { 1 } else { 0 }
+}
+
+/// What the program was started with.
+priv fn orders_from(mut s: State, args: Vec<str>) needs { std.sys.Fs } {
+    if args.is_empty() { return }
+    let paths: Vec<str> = []
+    let to_folder = args[0] == "extract-to-folder"
+    for i in 1..args.len() { if args[i] == "--to-folder" { to_folder = true } else { paths.push(whole_path(args[i])) } }
+    let known = args[0] is "open" | "extract-files" | "extract" | "extract-here" | "extract-to-folder" | "test" | "add" | "add-7z" | "add-zip" | "create" | "checksums"
+    if !known || (args.len() == 1 && (try std.sys.Fs.exists(args[0])) is .Ok(true)) {
+        let files: Vec<str> = args.map({ a => whole_path(a) })
+        if files.len() == 1 {
+            if (try std.sys.Fs.stat(files[0])) is .Ok(st) && st.kind is .Dir { s.browse(files[0]) } else { s.open_archive(files[0]) }
+        } else { s.several(files) }
+        return
+    }
+    if paths.is_empty() { return }
+    match args[0] {
+        "open" => if paths.len() == 1 { s.open_archive(paths[0]) } else { s.several(paths) },
+        "extract-files" => s.several(paths),
+        "add" => s.pack(paths),
+        "test" => quickly(mut s, "Testing", [Order { job: .Test { archives: paths } }]),
+        "checksums" => quickly(mut s, "Calculating Checksums", [Order { job: .Sums { paths } }]),
+        "create" => {
+            if paths.len() < 2 { return }
+            let output = paths[0].clone()
+            let _ = paths.remove(0) catch { _ => "" }
+            let plan = Plan {}
+            if arc.format_by_name(output) is .Some(f) { plan.format = f }
+            quickly(mut s, "Creating Archive", [Order { job: .Create { inputs: paths, output, plan, replace: false } }])
+        },
+        "add-7z" | "add-zip" => {
+            let plan = Plan { format: if args[0] == "add-7z" { .SevenZip } else { .Zip } }
+            let (folder, name) = place_for(paths)
+            let output = joined(folder, "$name.${ending(plan.format)}")
+            let n: u64 = 2
+            while (try std.sys.Fs.lstat(output)) is .Ok(_) { output = joined(folder, "$name ($n).${ending(plan.format)}"); n += 1 }
+            quickly(mut s, "Creating Archive", [Order { job: .Create { inputs: paths, output, plan, replace: false } }])
+        },
+        _ => {
+            let orders: Vec<Order> = []
+            for p in paths { orders.push(Order { job: .Extract { archive: p.clone(), into: if to_folder { .Folder } else { .Here }, dest: above(p), only: [], existing: .Fail, unlimited: false } }) }
+            quickly(mut s, "Extracting", orders)
+        },
+    }
+}
+
+/// The path from its drive on: the program may look at it much later.
+priv fn whole_path(p: str) -> str needs { std.sys.Fs } {
+    let q = p.replace("/", "\\")
+    if q.starts_with("\\\\") || (q.len() > 2 && q.byte(1) == ':') { return q }
+    let here = try std.sys.Fs.resolve(".")
+    match here { .Ok(h) => joined(h.replace("\\\\?\\", ""), q), .Err(_) => q }
+}
+
+priv fn quickly(mut s: State, title: str, orders: Vec<Order>) {
+    s.quick = true
+    s.quick_title = title.clone()
+    s.queue = orders.clone()
+    let one = s.queue[0].clone()
+    let _ = s.queue.remove(0) catch { _ => one.clone() }
+    s.start_with(one)
+}
+
+priv fn millis(n: i64) -> std.time.Duration { std.time.Duration { ns: n * 1_000_000 } }
+
+priv fn run(mut s: State, mut hand: Hand) needs { Desk, ui.WindowHost, arc.Host, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+    let answers = std.sync.Channel.unbounded<Answer>()
+    defer std.sync.Channel.release(move answers)
+    let reading = std.sync.Channel.unbounded<Task>()
+    defer std.sync.Channel.release(move reading)
+    let working = std.sync.Channel.unbounded<Task>()
+    defer std.sync.Channel.release(move working)
+    let updating = std.sync.Channel.unbounded<Task>()
+    defer std.sync.Channel.release(move updating)
+    let counter = std.sync.Shared.new(arc.Counter.new())
+    defer std.sync.Shared.release(move counter)
+    // Loading an update goes on beside the jobs of the user and ends with the window.
+    let closing = std.sync.Shared.new(arc.Counter.new())
+    defer std.sync.Shared.release(move closing)
+    scope {
+        let a = fork { worker(reading, answers, counter) }
+        let b = fork { worker(working, answers, counter) }
+        let c = fork { worker(updating, answers, closing) }
+        // Only this thread may touch the window.
+        window_loop(mut s, mut hand, answers, reading, working, updating, counter)
+        // A thread may be in the middle of something.
+        counter.with({ x => x.stop.store(true, .Relaxed) })
+        closing.with({ x => x.stop.store(true, .Relaxed) })
+        reading.close()
+        working.close()
+        updating.close()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+}
+
+priv fn window_loop(mut s: State, mut hand: Hand, answers: std.sync.Channel<Answer>, reading: std.sync.Channel<Task>, working: std.sync.Channel<Task>, updating: std.sync.Channel<Task>, counter: std.sync.Shared<arc.Counter>) needs { Desk, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let r = ui.app.Runner.open<u8, Msg>()
+    defer r.close()
+    carry_out(mut s, mut hand, reading, working, updating, counter)
+    while !hand.quit && r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, update) {
+        if hand.drops == 0 { hand.drops = Desk.catch_drops() }
+        let turned = after_turn(mut s, mut hand, answers, counter)
+        if carry_out(mut s, mut hand, reading, working, updating, counter) || turned { r.invalidate_all() }
+    }
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<u8, Msg>) {
+    let size = if !s.quick { ui.Size { w: 1080.0, h: 700.0 } } else if s.quick_title == "Calculating Checksums" { ui.Size { w: 760.0, h: 480.0 } } else { ui.Size { w: 560.0, h: 320.0 } }
+    let min = if s.quick { ui.Size { w: 460.0, h: 260.0 } } else { ui.Size { w: 760.0, h: 500.0 } }
+    let title = if s.quick { "${s.quick_title} - $TITLE" } else if s.inside() { "${leaf(s.shelves[s.shelves.len() - 1].list.archive)} - $TITLE" } else { TITLE }
+    sh.window_with(1, title, ui.app.WindowSpec { kind: .Standard { initial_size: size, min: .Some(min), close: .Ask }, theme: if s.dark { .Dark } else { .Light } })
+    sh.on_change({ i => .Sized { w: i.w, h: i.h } })
+    sh.on_close(.Shut)
+    // Only a message can move the keyboard, so one is sent.
+    if s.focus is .Some(_) { sh.every("focus", millis(10), .Tick) }
+    if s.busy { sh.every("progress", millis(100), .Tick) } else if !s.opened.is_empty() { sh.every("look", millis(1000), .Tick) }
+}
+
+priv fn update(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
+    // A click in the table takes the keyboard from the text fields.
+    if m is .Row { .. } | .Blank { .. } | .Close { c.focus(ui.Id.none()) }
+    s.update(m)
+    let rest: Vec<Wish> = []
+    if s.focus is .Some(field) { c.focus(field_id(field)); s.focus = .None }
+    for w in s.wishes { if w is .Focus { field } { c.focus(field_id(field)) } else { rest.push(w.clone()) } }
+    s.wishes = move rest
+}
+
+/// Takes in what the threads have to say, how far they are, and files that were dropped or changed. `true` when there is something new to show.
+priv fn after_turn(mut s: State, mut hand: Hand, answers: std.sync.Channel<Answer>, counter: std.sync.Shared<arc.Counter>) -> bool needs { Desk, std.sys.Fs, std.sys.Clock } {
+    let new = false
+    while answers.try_recv() is .Ok(a) { s.answer(a); new = true }
+    let dropped = take_drops(hand.drops)
+    if !dropped.is_empty() { s.receive(dropped); new = true }
+    let now = std.sys.Clock.now()
+    if s.busy {
+        let done = counter.with({ x => x.done.load(.Relaxed) })
+        if done != s.done && !s.scene {
+            s.done = done
+            let took = (now - hand.started).to_i64()
+            if took > 700_000_000 { s.rate = arc.speed(done, std.time.Duration { ns: took }) }
+            new = true
+        }
+    } else if !s.opened.is_empty() && now - hand.looked > 900_000_000 {
+        hand.looked = now
+        new = look_at_opened(mut s) || new
+    }
+    new
+}
+
+/// Whether a file that another program has open is different now. Two looks have to agree, because a program may still be writing.
+priv fn look_at_opened(mut s: State) -> bool needs { std.sys.Fs } {
+    let new = false
+    for i in 0..s.opened.len() {
+        if !s.opened[i].can_change || s.opened[i].changed { continue }
+        let st = std.sys.Fs.stat(s.opened[i].file) catch { _ => continue }
+        let state = (st.modified.ns, st.len)
+        if s.opened[i].saved.0 == 0 { s.opened[i].saved = state; s.opened[i].seen = state; continue }
+        if state != s.opened[i].seen { s.opened[i].seen = state; continue }
+        if state != s.opened[i].saved && !s.opened[i].shown { s.opened[i].changed = true; new = true }
+    }
+    if s.dialog is .None && !s.busy {
+        for i in 0..s.opened.len() {
+            if !s.opened[i].changed || !s.opened[i].can_change { continue }
+            if s.opened[i].always { s.save_back(i) } else { s.ask(.SaveBack { at: i }) }
+            return true
+        }
+    }
+    new
+}
+
+/// Does what the window asked for. `true` when it changed something.
+priv fn carry_out(mut s: State, mut hand: Hand, reading: std.sync.Channel<Task>, working: std.sync.Channel<Task>, updating: std.sync.Channel<Task>, counter: std.sync.Shared<arc.Counter>) -> bool needs { Desk, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let any = false
+    // Carrying one out can bring another one.
+    while !s.wishes.is_empty() {
+        any = true
+        let all = s.wishes.clone()
+        s.wishes.clear()
+        for w in all {
+            match w {
+                .Read => { let _ = reading.send(.Folder { path: s.folder.clone(), hidden: s.hidden }) },
+                .Arrange => s.arrange(),
+                .Start { order } => {
+                    counter.with({ x => { x.done.store(0, .Relaxed); x.stop.store(false, .Relaxed) } })
+                    hand.started = std.sys.Clock.now()
+                    let o = order.clone()
+                    let sizes: Vec<str> = match order.job { .Create { inputs, .. } => inputs.clone(), .Sums { paths } => paths.clone(), _ => [] }
+                    // Packing with a check goes through everything twice.
+                    if !sizes.is_empty() { s.total = weight(sizes); if order.job is .Create { plan, .. } && (plan.verify || plan.recycle) { s.total = s.total * 2 } }
+                    let _ = working.send(.Order { order: move o, temp: hand.temp.clone(), rar: s.rar.clone() })
+                },
+                .Choose { pick, title, folder, then } => { let paths = Desk.choose(pick, title, folder); s.chose(then, paths) },
+                .Launch { path, with } => {
+                    let ok = match with {
+                        .Choose => Desk.start("openas", path),
+                        .Editor => Desk.run(if s.editor.is_empty() { "notepad.exe" } else { s.editor }, "\"$path\""),
+                        _ => Desk.start("open", path),
+                    }
+                    if !ok { s.complain("Windows could not open ${leaf(path)}") }
+                },
+                .Drag { files } => {
+                    if Desk.button_down() { let _ = Desk.drag_out(files) } else if s.inside() { Desk.copy_files(files); s.say("Unpacked and copied: paste the files where you want them") }
+                },
+                .Web { address } => { let _ = Desk.start("open", address) },
+                .Reveal { path } => Desk.reveal(path),
+                .Recycle { paths } => { if Desk.recycle(paths) { s.say("Moved ${count(paths.len(), "item", "items")} to the Recycle Bin") } else { s.complain("not everything was moved to the Recycle Bin") }; s.wish(.Read) },
+                .NewFolder { path } => {
+                    if (try std.sys.Fs.create_dir(path)) is .Err(e) { s.complain("the folder was not created: $e") } else { s.wanted = path.clone() }
+                    s.wish(.Read)
+                },
+                .Move { from, to } => {
+                    // Other letters of the same name are no other file.
+                    let same = std.text.ascii_lower_str(from) == std.text.ascii_lower_str(to)
+                    if !same && (try std.sys.Fs.lstat(to)) is .Ok(_) { s.complain("${leaf(to)} exists already"); s.wanted = from.clone() } else if (try std.sys.Fs.rename(from, to)) is .Err(e) { s.complain("not renamed: $e"); s.wanted = from.clone() }
+                    s.wish(.Read)
+                },
+                .CopyText { text } => { Desk.copy_text(text); s.say("Copied") },
+                .CopyFiles { paths } => Desk.copy_files(paths),
+                .PasteFiles => { let paths = Desk.paste_files(); s.receive(paths) },
+                .PasteSecret => { let t = Desk.paste_text(); s.secret.push(t.split("\n")[0].trim()) },
+                .Save => {
+                    s.one_file = s.inputs.len() == 1 && (try std.sys.Fs.stat(s.inputs[0])) is .Ok(st) && st.kind is .File
+                    if !s.formats().contains(s.plan.format) { s.plan.format = .Zip }
+                    save(s, hand)
+                },
+                .Menu { on } => { if !set_menu(on) { s.complain("Windows did not take all of the settings") }; s.in_menu = has_menu() },
+                .Types { on } => { if !set_types(on) { s.complain("Windows did not take all of the settings") }; s.in_types = has_types() },
+                .DefaultApps => { let _ = Desk.start("open", "ms-settings:defaultapps") },
+                .Update { asked } => { let _ = updating.send(.Update { folder: hand.update.clone(), asked, curl: "${std.sys.Env.var_non_empty("SystemRoot") ?? "C:\\Windows"}\\System32\\curl.exe" }) },
+                .Restart => { if Desk.run(joined(joined(joined(hand.update, "update.staging"), "new"), EXE), "--apply-update") { hand.quit = true } else { s.complain("the update could not be started") } },
+                .Stop => counter.with({ x => x.stop.store(true, .Relaxed) }),
+                .Focus { field } => { s.focus = .Some(field) },
+                .Quit => { if !s.quick { save(s, hand) }; hand.quit = true },
+            }
+        }
+    }
+    if hand.quit { Desk.wake() }
+    any
+}
+
+priv fn save(s: State, hand: Hand) needs { std.sys.Fs } {
+    if s.scene { return }
+    let _ = try {
+        std.sys.Fs.make_dir_all(hand.data)?
+        std.sys.Fs.write_atomic(joined(hand.data, "settings.json"), std.bytes.of_str(s.settings()))?
+    }
+}
+
+/// The bytes in files and folders.
+priv fn weight(paths: Vec<str>) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    let todo = paths.clone()
+    let seen: u64 = 0
+    while (try todo.pop()) is .Ok(p) {
+        // The number is only for the progress; a huge tree must not hold up the window.
+        seen += 1
+        if seen > 20_000 { return 0 }
+        let st = std.sys.Fs.lstat(p) catch { _ => continue }
+        if st.kind is .File { n += st.len } else if st.kind is .Dir { for e in std.sys.Fs.list(p) catch { _ => [] } { todo.push(joined(p, e.name)) } }
+    }
+    n
+}

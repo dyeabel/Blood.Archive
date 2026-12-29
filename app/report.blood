@@ -1,0 +1,27 @@
+/// Failures and skipped entries, as a person reads them.
+namespace arc
+
+/// Why the whole job stopped.
+pub struct Failed { pub message: str }
+
+impl std.Show for Failed {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+/// What a job did. `skipped` counts the entries that a warning was printed for.
+pub struct Report {
+    pub files: u64 = 0
+    pub bytes: u64 = 0
+    pub skipped: u64 = 0
+    /// Files that were there already and stayed.
+    pub left: u64 = 0
+    /// What a person should know about the skipped entries.
+    pub notes: Vec<str> = []
+}
+
+pub fn Report.skip(mut r: Report, name: str, why: str) {
+    r.skipped += 1
+    if r.notes.len() < 1000 { r.notes.push("skipped ${printable(name)}: $why") }
+}
+
+pub fn io_failed(e: std.sys.IoError) -> Failed { Failed { message: printable("$e") } }

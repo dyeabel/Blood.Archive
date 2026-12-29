@@ -1,0 +1,325 @@
+/// Packing with BZip2. Blocks are packed side by side and put together bit by bit.
+namespace arc
+
+/// One packed block: its bits from the highest one of each byte, and the checksum of its data.
+pub struct BzBlock { pub bytes: Vec<u8>, pub bits: u64, pub crc: u32 }
+
+/// Bits from the highest one.
+pub struct HighBits { pub out: Vec<u8>, acc: u64 = 0, count: u64 = 0 }
+
+@inline
+@overflow(wrap)
+pub fn HighBits.put(mut b: HighBits, value: u64, n: u64) {
+    b.acc = b.acc << n | value
+    b.count += n
+    while b.count >= 8 {
+        b.count -= 8
+        b.out.push_byte((b.acc >> b.count).to_u8())
+    }
+}
+
+pub fn HighBits.end(mut b: HighBits) { if b.count > 0 { b.put(0, 8 - b.count) } }
+
+/// Appends the bits of a block that was packed by itself.
+@overflow(wrap)
+pub fn HighBits.join(mut b: HighBits, k: BzBlock) {
+    let whole = k.bits / 8
+    if b.count == 0 { b.out.push_bytes(k.bytes.view_of()[0..whole]) } else { for i in 0..whole { b.put(k.bytes[i].to_u64(), 8) } }
+    let rest = k.bits % 8
+    if rest > 0 { b.put((k.bytes[whole] >> (8 - rest).to_u8()).to_u64(), rest) }
+}
+
+/// Where a block that starts at `from` has to end, so that its runs fit in `level` times 100 000 bytes.
+@overflow(wrap)
+pub fn bz_cut(data: [u8], from: u64, level: u64) -> u64 {
+    let most = level * 100_000 - 24
+    let n: u64 = 0
+    let at = from
+    while at < data.len() && n < most {
+        let v = data[at]
+        let run: u64 = 1
+        while run < 255 && at + run < data.len() && data[at + run] == v { run += 1 }
+        n += if run >= 4 { 5 } else { run }
+        at += run
+    }
+    at
+}
+
+/// The checksum of BZip2 is the one of ZIP with all bits turned around.
+priv fn bz_table() -> Vec<u32> {
+    Vec.from_fn(256, { i =>
+        let c = i.to_u32() << 24
+        for _ in 0..8 { c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04c1_1db7 } else { c << 1 } }
+        c
+    })
+}
+
+@overflow(wrap)
+pub fn bz_block(data: [u8]) -> BzBlock {
+    let table = bz_table()
+    let crc: u32 = 0xffff_ffff
+    for v in data { crc = (crc << 8) ^ table[((crc >> 24) ^ v.to_u32()).to_u64()] }
+    crc = ~crc
+    // After four equal bytes comes how many more there are.
+    let plain: Vec<u8> = Vec.with_capacity_u8(data.len() + 64)
+    let at: u64 = 0
+    while at < data.len() {
+        let v = data[at]
+        let run: u64 = 1
+        while run < 255 && at + run < data.len() && data[at + run] == v { run += 1 }
+        for _ in 0..std.num.min(run, 4) { plain.push_byte(v) }
+        if run >= 4 { plain.push_byte((run - 4).to_u8()) }
+        at += run
+    }
+    let (last, origin) = bwt(plain)
+    let b = HighBits { out: Vec.with_capacity_u8(data.len() / 2 + 64) }
+    b.put(0x3141_59, 24)
+    b.put(0x2653_59, 24)
+    b.put((crc >> 16).to_u64(), 16)
+    b.put((crc & 0xffff).to_u64(), 16)
+    b.put(0, 1)
+    b.put(origin, 24)
+    b.symbols(last)
+    let bits = b.out.len() * 8 + b.count
+    b.end()
+    BzBlock { bytes: std.mem.take(mut b.out), bits, crc }
+}
+
+/// Sorts all rotations of `data`; gives the byte before each and the place of the first one.
+/// The rotations are sorted by their first bytes, and then by twice as many again and again: how the rest of a
+/// rotation compares is known from the round before.
+@overflow(wrap)
+priv fn bwt(data: Vec<u8>) -> (Vec<u8>, u64) {
+    let n = data.len()
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    let low: u64 = 0xf_ffff
+    let window: u64 = 0
+    for i in 0..5 { window = window << 8 | data[i % n].to_u64() }
+    for i in 0..n {
+        keys.push((window & 0xff_ffff_ffff) << 20 | i)
+        window = window << 8 | data[(i + 5) % n].to_u64()
+    }
+    std.slice.sort_u64(mut keys.view_of_mut())
+    let place: Vec<u32> = Vec.filled(n, 0u32)
+    let rank: Vec<u32> = Vec.filled(n, 0u32)
+    let open: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        let end = i + 1
+        while end < n && keys[end] >> 20 == keys[i] >> 20 { end += 1 }
+        for k in i..end {
+            place[k] = (keys[k] & low).to_u32()
+            rank[keys[k] & low] = i.to_u32()
+            if end - i > 1 { open.push(keys[k] & low) }
+        }
+        i = end
+    }
+    let h: u64 = 5
+    while !open.is_empty() && h < n {
+        keys.clear()
+        for k in open {
+            let next = k + h
+            if next >= n { next -= n }
+            keys.push(rank[k].to_u64() << 40 | rank[next].to_u64() << 20 | k)
+        }
+        std.slice.sort_u64(mut keys.view_of_mut())
+        open.clear()
+        let fresh: Vec<(u32, u32)> = []
+        i = 0
+        while i < keys.len() {
+            // One group of the round before: its members stay at its places.
+            let group = keys[i] >> 40
+            let first = i
+            while i < keys.len() && keys[i] >> 40 == group {
+                let end = i + 1
+                while end < keys.len() && keys[end] >> 20 == keys[i] >> 20 { end += 1 }
+                let to = group + i - first
+                for k in i..end {
+                    let who = keys[k] & low
+                    place[group + k - first] = who.to_u32()
+                    fresh.push((who.to_u32(), to.to_u32()))
+                    if end - i > 1 { open.push(who) }
+                }
+                i = end
+            }
+        }
+        for (who, to) in fresh { rank[who.to_u64()] = to }
+        h *= 2
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    let origin: u64 = 0
+    for k in 0..n {
+        let p = place[k].to_u64()
+        if p == 0 { origin = k }
+        out.push_byte(data[if p == 0 { n - 1 } else { p - 1 }])
+    }
+    (out, origin)
+}
+
+/// Turns the bytes into places in a list of the last used ones, with runs of zeros, and writes them with
+/// up to six codes, each of which fits some parts best.
+@overflow(wrap)
+priv fn HighBits.symbols(mut b: HighBits, last: Vec<u8>) {
+    let used: [bool; 256] = [false; 256]
+    for v in last { used[v.to_u64()] = true }
+    let groups: u64 = 0
+    for g in 0..16 { for k in 0..16 { if used[16 * g + k] { groups |= 0x8000u64 >> g } } }
+    b.put(groups, 16)
+    let front: [u8; 256] = [0; 256]
+    let kinds: u64 = 0
+    for g in 0..16 {
+        if groups & (0x8000u64 >> g) == 0 { continue }
+        let some: u64 = 0
+        for k in 0..16 {
+            if !used[16 * g + k] { continue }
+            some |= 0x8000u64 >> k
+            front[kinds] = (16 * g + k).to_u8()
+            kinds += 1
+        }
+        b.put(some, 16)
+    }
+    let symbols: Vec<u16> = Vec.with_capacity(last.len() + 1)
+    let run: u64 = 0
+    for v in last {
+        if front[0] == v {
+            run += 1
+            continue
+        }
+        push_run(mut symbols, run)
+        run = 0
+        let k: u64 = 1
+        let held = front[0]
+        while front[k] != v {
+            let next = front[k]
+            front[k] = held
+            held = next
+            k += 1
+        }
+        front[k] = held
+        front[0] = v
+        symbols.push((k + 1).to_u16())
+    }
+    push_run(mut symbols, run)
+    symbols.push((kinds + 1).to_u16())
+    let size = kinds + 2
+    let parts = (symbols.len() + 49) / 50
+    let tables: u64 = if symbols.len() < 200 { 2 } else if symbols.len() < 600 { 3 } else if symbols.len() < 1200 { 4 } else if symbols.len() < 2400 { 5 } else { 6 }
+    // At first, each code is good for a range of symbols.
+    let lengths: Vec<u8> = Vec.filled(6 * 258, 15u8)
+    let freq: [u32; 258] = [0; 258]
+    for s in symbols { freq[s.to_u64()] += 1 }
+    let from: u64 = 0
+    let rest = symbols.len()
+    for t in 0..tables {
+        let want = rest / (tables - t)
+        let to = from
+        let sum: u64 = 0
+        while to < size && sum < want { sum += freq[to].to_u64(); to += 1 }
+        for s in from..to { lengths[t * 258 + s] = 0 }
+        from = to
+        rest -= sum
+    }
+    let chosen: Vec<u8> = Vec.filled(parts, 0u8)
+    for _ in 0..4 {
+        let counts: Vec<u32> = Vec.filled(6 * 258, 0u32)
+        for p in 0..parts {
+            let end = std.num.min(symbols.len(), 50 * p + 50)
+            let best: u64 = 0
+            let least: u64 = NONE
+            for t in 0..tables {
+                let cost: u64 = 0
+                for k in 50 * p..end { cost += lengths[t * 258 + symbols[k].to_u64()].to_u64() }
+                if cost < least { least = cost; best = t }
+            }
+            chosen[p] = best.to_u8()
+            for k in 50 * p..end { counts[best * 258 + symbols[k].to_u64()] += 1 }
+        }
+        for t in 0..tables {
+            // Every symbol needs a code, also the ones that do not occur.
+            for s in 0..size { if counts[t * 258 + s] == 0 { counts[t * 258 + s] = 1 } }
+            let all = lengths.view_of_mut()
+            code_lengths(counts.view_of()[t * 258..t * 258 + size], 17, mut all[t * 258..t * 258 + size])
+        }
+    }
+    b.put(tables, 3)
+    b.put(parts, 15)
+    let order: [u8; 6] = [0, 1, 2, 3, 4, 5]
+    for c in chosen {
+        let k: u64 = 0
+        while order[k] != c { k += 1 }
+        for _ in 0..k { b.put(1, 1) }
+        b.put(0, 1)
+        while k > 0 {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[0] = c
+    }
+    let codes: Vec<u32> = Vec.filled(6 * 258, 0u32)
+    for t in 0..tables {
+        let now = lengths[t * 258].to_u64()
+        b.put(now, 5)
+        for s in 0..size {
+            let n = lengths[t * 258 + s].to_u64()
+            while now < n { b.put(2, 2); now += 1 }
+            while now > n { b.put(3, 2); now -= 1 }
+            b.put(0, 1)
+        }
+        let code: u32 = 0
+        for n in 1..18u8 {
+            for s in 0..size { if lengths[t * 258 + s] == n { codes[t * 258 + s] = code; code += 1 } }
+            code <<= 1
+        }
+    }
+    for p in 0..parts {
+        let t = chosen[p].to_u64() * 258
+        for k in 50 * p..std.num.min(symbols.len(), 50 * p + 50) {
+            let s = t + symbols[k].to_u64()
+            b.put(codes[s].to_u64(), lengths[s].to_u64())
+        }
+    }
+}
+
+/// How often the first place comes in a row, in digits of 1 and 2.
+priv fn push_run(mut out: Vec<u16>, run: u64) {
+    let n = run
+    while n > 0 {
+        out.push(if n & 1 == 1 { 0 } else { 1 })
+        n = (n - 1) / 2
+    }
+}
+
+test "BZip2 comes back: text, noise, runs and one byte" {
+    let data: Vec<u8> = []
+    let x: u64 = 7
+    for i in 0..260_000 {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        data.push_byte(if i < 90_000 { 'a' + ((i * i / 7) % 13).to_u8() } else if i < 150_000 { (x >> 56).to_u8() } else if i < 200_000 { (x >> 63).to_u8() } else if i < 210_000 { (i % 3).to_u8() } else { 0 })
+    }
+    for (from, to) in [(0u64, 1u64), (0, 7), (0, 90_000), (80_000, 180_000), (0, 260_000), (199_000, 210_000), (210_000, 260_000)] {
+        let part = data.view_of()[from..to]
+        let packed = HighBits { out: ['B', 'Z', 'h', '9'] }
+        let k = bz_block(part)
+        packed.join(k)
+        for v in [0x17u64, 0x72, 0x45, 0x38, 0x50, 0x90] { packed.put(v, 8) }
+        packed.put((k.crc >> 16).to_u64(), 16)
+        packed.put((k.crc & 0xffff).to_u64(), 16)
+        packed.end()
+        let u = Unpacker.new()
+        u.open(.Bzip2, Feed.plain(0, packed.out.len()), part.len(), NO_PROPS)?
+        provide { Watch.Nobody, std.sys.MemFs } {
+            std.sys.Fs.write("/p", packed.out)?
+            let d = Disk.open("/p")?
+            defer Disk.close(move d)
+            let at: u64 = 0
+            while at < part.len() {
+                u.next(d)?
+                let n = u.piece().len()
+                assert u.piece() == part[at..at + n]
+                u.used(n)
+                at += n
+            }
+            u.finish(d)?
+        }
+    }
+}

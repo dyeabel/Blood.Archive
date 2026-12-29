@@ -1,0 +1,335 @@
+/// Packs one piece of data with Deflate. The pieces of a file are independent jobs: each may refer to the
+/// 32 KB before it and ends on a whole byte, so they only have to be put one after another.
+namespace arc
+
+pub const WINDOW: u64 = 32_768
+
+priv struct Bits { out: Vec<u8>, acc: u64 = 0, count: u64 = 0 }
+
+@inline
+@overflow(wrap)
+priv fn Bits.put(mut b: Bits, value: u64, n: u64) {
+    b.acc |= value << b.count
+    b.count += n
+    if b.count >= 32 {
+        b.out.push_u32_le(b.acc.to_u32())
+        b.acc >>= 32
+        b.count -= 32
+    }
+}
+
+priv fn Bits.align(mut b: Bits) {
+    while b.count > 0 {
+        b.out.push_byte(b.acc.to_u8())
+        b.acc >>= 8
+        b.count -= std.num.min(b.count, 8)
+    }
+    b.acc = 0
+}
+
+/// The shortest code for `freqs` with lengths up to `limit`.
+pub fn code_lengths(freqs: [u32], limit: u64, mut lengths: [u8]) {
+    std.slice.fill(mut lengths, 0u8)
+    let order: Vec<u64> = []
+    for s in 0..freqs.len() { if freqs[s] > 0 { order.push(freqs[s].to_u64() << 16 | s) } }
+    let n = order.len()
+    if n == 0 { return }
+    if n == 1 {
+        lengths[order[0] & 0xffff] = 1
+        return
+    }
+    order.sort_unstable()
+    // Join the two rarest again and again; `joined` stays sorted by itself.
+    let weight: Vec<u64> = Vec.filled(2 * n, 0u64)
+    let parent: Vec<u32> = Vec.filled(2 * n, 0u32)
+    for i in 0..n { weight[i] = order[i] >> 16 }
+    let leaf: u64 = 0
+    let inner = n
+    for to in n..2 * n - 1 {
+        for _ in 0..2 {
+            let k = if leaf < n && (inner >= to || weight[leaf] <= weight[inner]) { leaf += 1; leaf - 1 } else { inner += 1; inner - 1 }
+            weight[to] += weight[k]
+            parent[k] = to.to_u32()
+        }
+    }
+    let depth: Vec<u64> = Vec.filled(2 * n, 0u64)
+    let counts: Vec<u64> = Vec.filled(limit + 1, 0u64)
+    let k = 2 * n - 2
+    while k > 0 {
+        k -= 1
+        depth[k] = depth[parent[k].to_u64()] + 1
+        if k < n { counts[std.num.min(depth[k], limit)] += 1 }
+    }
+    // Codes that were cut to the limit take too much room: lengthen shorter ones until everything fits.
+    let total: u64 = 0
+    for i in 1..=limit { total += counts[i] << (limit - i) }
+    while total > 1u64 << limit {
+        counts[limit] -= 1
+        let i = limit - 1
+        while counts[i] == 0 { i -= 1 }
+        counts[i] -= 1
+        counts[i + 1] += 2
+        total -= 1
+    }
+    let at: u64 = 0
+    for i in 0..limit {
+        for _ in 0..counts[limit - i] {
+            lengths[order[at] & 0xffff] = (limit - i).to_u8()
+            at += 1
+        }
+    }
+}
+
+/// The codes for `lengths`, ready to be written from the lowest bit; the length is in the bits 16 and up.
+priv fn codes(lengths: [u8]) -> Vec<u32> {
+    let next: [u32; 17] = [0; 17]
+    for n in lengths { if n > 0 { next[n.to_u64() + 1] += 1 } }
+    let code: u32 = 0
+    for n in 1..17 {
+        code = (code + next[n]) << 1
+        next[n] = code
+    }
+    let out: Vec<u32> = []
+    for n in lengths {
+        if n == 0 { out.push(0); continue }
+        out.push(std.compress.deflate.reverse_bits(next[n.to_u64()], n.to_u64()) | n.to_u32() << 16)
+        next[n.to_u64()] += 1
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn dist_symbol(dist: u64) -> u64 {
+    if dist <= 4 { return dist - 1 }
+    let d = dist - 1
+    let top = 63 - d.leading_zeros()
+    2 * top + ((d >> (top - 1)) & 1)
+}
+
+@inline
+@overflow(wrap)
+priv fn length_symbol(len: u64) -> u64 {
+    if len <= 10 { return len - 3 }
+    if len == 258 { return 28 }
+    let l = len - 3
+    let top = 63 - l.leading_zeros()
+    4 * (top - 1) + ((l >> (top - 2)) & 3)
+}
+
+priv const TOKENS: u64 = 24_576
+
+priv struct Packer {
+    bits: Bits
+    /// A literal, or a length << 16 | distance.
+    tokens: Vec<u32>
+    lit: Vec<u32>
+    dist: Vec<u32>
+    /// Where the data of the open block starts.
+    start: u64
+}
+
+@inline
+priv fn Packer.literal(mut p: Packer, b: u8) {
+    p.tokens.push(b.to_u32())
+    p.lit[b.to_u64()] += 1
+}
+
+@inline
+priv fn Packer.matched(mut p: Packer, m: Found) {
+    p.tokens.push((m.len << 16 | m.dist).to_u32())
+    p.lit[257 + length_symbol(m.len)] += 1
+    p.dist[dist_symbol(m.dist)] += 1
+}
+
+/// Packs `data[from..]`; what is before `from` is known to the reader. The last piece of a file ends the stream.
+@overflow(wrap)
+pub fn deflate(data: [u8], from: u64, last: bool, level: Level) -> Vec<u8> {
+    let f = match level {
+        .Store | .Fast => Finder.new(data.len(), WINDOW, 6, 32),
+        .Normal => Finder.new(data.len(), WINDOW, 48, 130),
+        .Maximum => Finder.new(data.len(), WINDOW, 600, 258),
+    }
+    let end = data.len()
+    let p = Packer { bits: Bits { out: Vec.with_capacity_u8((end - from) / 2 + 64) }, tokens: [], lit: Vec.filled(288, 0u32), dist: Vec.filled(30, 0u32), start: from }
+    // The last bytes cannot start a match of four.
+    let stop = if end < 4 { 0 } else { end - 3 }
+    let at: u64 = 0
+    while at < from && at < stop {
+        f.add(data, at)
+        at += 1
+    }
+    at = from
+    let old = Found { len: 0, dist: 0 }
+    while at < end {
+        let new = Found { len: 0, dist: 0 }
+        if at < stop {
+            let depth = if old.len >= 8 { f.depth / 4 } else { f.depth }
+            if old.len < 32 { new = f.find(data, at, std.num.min(end - at, 258), old.len, depth) } else { f.add(data, at) }
+        }
+        if new.len == 4 && new.dist > 16_384 { new.len = 0 }
+        if new.len > old.len {
+            // A longer match starts one byte later.
+            if old.len > 0 { p.literal(data[at - 1]) }
+            old = new
+            at += 1
+        } else if old.len > 0 {
+            p.matched(old)
+            let next = at - 1 + old.len
+            at += 1
+            while at < next {
+                if at < stop { f.add(data, at) }
+                at += 1
+            }
+            old.len = 0
+        } else {
+            p.literal(data[at])
+            at += 1
+        }
+        if p.tokens.len() >= TOKENS && old.len == 0 {
+            p.block(data, at, false)
+        }
+    }
+    if old.len > 0 { p.matched(old) }
+    if last || !p.tokens.is_empty() { p.block(data, end, last) }
+    if !last {
+        // An empty stored block ends on a whole byte.
+        p.bits.put(0, 3)
+        p.bits.align()
+        p.bits.out.push_u32_le(0xffff_0000)
+    }
+    p.bits.align()
+    std.mem.take(mut p.bits.out)
+}
+
+/// Writes the tokens of `data[start..end]` in the shortest of the three ways.
+priv fn Packer.block(mut p: Packer, data: [u8], end: u64, last: bool) {
+    let final: u64 = if last { 1 } else { 0 }
+    p.lit[256] = 1
+    let lengths: [u8; 320] = [0; 320]
+    code_lengths(p.lit.view_of()[0..286], 15, mut lengths[0..286])
+    code_lengths(p.dist.view_of(), 15, mut lengths[288..318])
+    let lits: u64 = 286
+    while lits > 257 && lengths[lits - 1] == 0 { lits -= 1 }
+    let dists: u64 = 30
+    while dists > 1 && lengths[288 + dists - 1] == 0 { dists -= 1 }
+    let both: Vec<u8> = []
+    both.push_bytes(lengths[0..lits])
+    both.push_bytes(lengths[288..288 + dists])
+    // Runs of the same length: a symbol in the low 5 bits and its extra value above.
+    let runs: Vec<u32> = []
+    let rare: [u32; 19] = [0; 19]
+    let i: u64 = 0
+    while i < both.len() {
+        let v = both[i]
+        let n: u64 = 1
+        while i + n < both.len() && both[i + n] == v { n += 1 }
+        i += n
+        if v != 0 { runs.push(v.to_u32()); n -= 1 }
+        while n >= 3 {
+            let k = std.num.min(n, if v != 0 { 6 } else { 138 })
+            runs.push(if v != 0 { 16 | (k - 3).to_u32() << 5 } else if k <= 10 { 17 | (k - 3).to_u32() << 5 } else { 18 | (k - 11).to_u32() << 5 })
+            n -= k
+        }
+        for _ in 0..n { runs.push(v.to_u32()) }
+    }
+    for r in runs { rare[(r & 31).to_u64()] += 1 }
+    let short: [u8; 19] = [0; 19]
+    code_lengths(rare[0..19], 7, mut short[0..19])
+    let orders: u64 = 19
+    while orders > 4 && short[LENGTHS_ORDER[orders - 1].to_u64()] == 0 { orders -= 1 }
+
+    let extra: u64 = 0
+    let dynamic: u64 = 14 + 3 * orders
+    let fixed: u64 = 0
+    for s in 0..19 { dynamic += rare[s].to_u64() * (short[s].to_u64() + if s == 16 { 2 } else if s == 17 { 3 } else if s == 18 { 7 } else { 0 }) }
+    for s in 0..286 {
+        let n = p.lit[s].to_u64()
+        dynamic += n * lengths[s].to_u64()
+        fixed += n * if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 }
+        if s > 256 { extra += n * LENGTH_EXTRA[s - 257].to_u64() }
+    }
+    for s in 0..30 {
+        let n = p.dist[s].to_u64()
+        dynamic += n * lengths[288 + s].to_u64()
+        fixed += n * 5
+        extra += n * DIST_EXTRA[s].to_u64()
+    }
+    let size = end - p.start
+    if (size + 5 * (size / 65_535 + 1)) * 8 <= std.num.min(dynamic, fixed) + extra {
+        p.stored(data, end, final)
+    } else if fixed <= dynamic {
+        for s in 0..288 { lengths[s] = if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 } }
+        for s in 288..320 { lengths[s] = 5 }
+        p.bits.put(final | 2, 3)
+        p.write(codes(lengths[0..288]), codes(lengths[288..320]))
+    } else {
+        p.bits.put(final | 4 | (lits - 257) << 3 | (dists - 1) << 8 | (orders - 4) << 13, 17)
+        for k in 0..orders { p.bits.put(short[LENGTHS_ORDER[k].to_u64()].to_u64(), 3) }
+        let c = codes(short[0..19])
+        for r in runs {
+            let s = (r & 31).to_u64()
+            p.bits.put((c[s] & 0xffff).to_u64(), (c[s] >> 16).to_u64())
+            if s >= 16 { p.bits.put((r >> 5).to_u64(), if s == 16 { 2 } else if s == 17 { 3 } else { 7 }) }
+        }
+        p.write(codes(lengths[0..288]), codes(lengths[288..320]))
+    }
+    p.tokens.clear()
+    std.slice.fill(mut p.lit.view_of_mut(), 0u32)
+    std.slice.fill(mut p.dist.view_of_mut(), 0u32)
+    p.start = end
+}
+
+@overflow(wrap)
+priv fn Packer.write(mut p: Packer, lit: Vec<u32>, dist: Vec<u32>) {
+    for t in p.tokens {
+        if t < 256 {
+            let c = lit[t.to_u64()]
+            p.bits.put((c & 0xffff).to_u64(), (c >> 16).to_u64())
+            continue
+        }
+        let len = (t >> 16).to_u64()
+        let d = (t & 0xffff).to_u64()
+        let s = length_symbol(len)
+        let c = lit[257 + s]
+        p.bits.put((c & 0xffff).to_u64(), (c >> 16).to_u64())
+        p.bits.put(len - LENGTH_BASE[s].to_u64(), LENGTH_EXTRA[s].to_u64())
+        let k = dist_symbol(d)
+        let e = dist[k]
+        p.bits.put((e & 0xffff).to_u64(), (e >> 16).to_u64())
+        p.bits.put(d - DIST_BASE[k].to_u64(), DIST_EXTRA[k].to_u64())
+    }
+    let c = lit[256]
+    p.bits.put((c & 0xffff).to_u64(), (c >> 16).to_u64())
+}
+
+priv fn Packer.stored(mut p: Packer, data: [u8], end: u64, final: u64) {
+    let at = p.start
+    while true {
+        let n = std.num.min(end - at, 65_535)
+        p.bits.put(if at + n == end { final } else { 0 }, 3)
+        p.bits.align()
+        p.bits.out.push_u16_le(n.to_u16())
+        p.bits.out.push_u16_le((n ^ 0xffff).to_u16())
+        p.bits.out.push_bytes(data[at..at + n])
+        at += n
+        if at == end { return }
+    }
+}
+
+test "deflate comes back, in pieces and in every kind of block" {
+    let text: Vec<u8> = []
+    let x: u64 = 1
+    for i in 0..60_000 {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        // Repeating text, then noise, then zeros.
+        text.push_byte(if i < 20_000 { 'a' + ((i * i / 7) % 13).to_u8() } else if i < 40_000 { (x >> 56).to_u8() } else { 0 })
+    }
+    for cut in [0u64, 1, 5, 33_000, 45_000, 59_999, 60_000] {
+        let out = deflate(text.view_of()[0..cut], 0, false, .Normal)
+        let from = std.num.min(cut, WINDOW)
+        out.push_bytes(deflate(text.view_of()[cut - from..60_000], from, true, .Normal))
+        assert std.compress.deflate.inflate_raw(out, 100_000)? == text
+        assert out.len() < 24_000
+    }
+}

@@ -1,0 +1,411 @@
+/// The unpacked data of a ZIP entry or of a whole 7z block, piece by piece.
+namespace arc
+
+pub struct Source {
+    main: Unpacker
+    filter: Option<Filter> = .None
+    /// Filtered data: `at..ready` can be used, the filter still needs what follows.
+    out: std.bytes.Bytes
+    at: u64 = 0
+    ready: u64 = 0
+    /// Where `out` starts in the data.
+    base: u64 = 0
+    left: u64 = 0
+    past: Vec<u8>
+    /// Is filled only for BCJ2, which joins four streams: here are the calls, the jumps and the decisions.
+    parts: Vec<Unpacker>
+    /// Is used only for cabinets and WIM files.
+    chunks: Chunks
+    rar: Rar
+    probs: Vec<u16>
+    /// Making a key takes long, and most blocks have the same one.
+    keys: Vec<(Vec<u8>, [u8; 32])>
+    range: u32 = 0
+    code: u32 = 0
+    before: u8 = 0
+}
+
+pub fn Source.new() -> Source {
+    Source { main: Unpacker.new(), out: std.bytes.Bytes.new(), past: [], parts: [], chunks: Chunks.new(), rar: Rar.new(), probs: [], keys: [] }
+}
+
+priv fn Source.start(mut s: Source, size: u64) {
+    s.filter = .None
+    s.parts.clear()
+    s.chunks.stop()
+    s.rar.stop()
+    s.out.clear()
+    s.at = 0
+    s.ready = 0
+    s.base = 0
+    s.left = size
+}
+
+/// Data of one stream without filters; `size` may be `NONE`.
+pub fn Source.open(mut s: Source, method: Method, move feed: Feed, size: u64, props: [u8]) fails { Failed } {
+    s.start(size)
+    s.main.open(method, move feed, size, props)?
+}
+
+/// Everything in a folder of a cabinet.
+pub fn Source.open_folder(mut s: Source, f: CabFolder) fails { Failed } {
+    s.start(NONE)
+    s.chunks.open_folder(f)?
+}
+
+/// Files of a RAR that were packed together.
+pub fn Source.open_rar(mut s: Source, b: RarBlock, password: Option<str>) {
+    s.start(NONE)
+    s.rar.start(b, password)
+}
+
+/// A file of a WIM.
+pub fn Source.open_blob(mut s: Source, d: Disk, w: WimIndex, b: Blob) needs { Watch, std.sys.Fs } fails { Failed } {
+    s.start(b.size)
+    s.chunks.open_blob(d, w, b)?
+}
+
+/// Goes over `n` bytes.
+pub fn Source.skip(mut s: Source, d: Disk, n: u64) needs { Watch, std.sys.Fs } fails { Failed } {
+    let left = n
+    if s.direct() && s.main.can_jump() {
+        s.main.jump(n)?
+        if s.left != NONE { s.left -= n }
+        return
+    }
+    while left > 0 {
+        if s.piece().is_empty() {
+            s.next(d)?
+            if s.piece().is_empty() { fail ends_early() }
+        }
+        let k = std.num.min(left, s.piece().len())
+        s.used(k)
+        left -= k
+    }
+}
+
+/// Up to `n` bytes into `out`; fewer only at the end.
+pub fn Source.take(mut s: Source, d: Disk, n: u64, mut out: std.bytes.Bytes) -> u64 needs { Watch, std.sys.Fs } fails { Failed } {
+    out.clear()
+    while out.len() < n {
+        if s.piece().is_empty() {
+            if s.left == 0 { break }
+            s.next(d)?
+            if s.piece().is_empty() { break }
+        }
+        let k = std.num.min(n - out.len(), s.piece().len())
+        out.push_bytes(s.piece()[0..k])
+        s.used(k)
+    }
+    out.len()
+}
+
+/// Opens a block that `Block.problem` finds nothing wrong with.
+pub fn Source.open_block(mut s: Source, b: Block, streams: Vec<(u64, u64)>, password: Option<str>) fails { Failed } {
+    let why = b.problem()
+    if !why.is_empty() { fail Failed { message: why } }
+    s.start(b.size())
+    let last = b.last_coder()
+    let input = b.first_input(last)
+    if b.coders[last].id == BCJ2 {
+        for k in 1..4 {
+            let u = Unpacker.new()
+            s.open_input(mut u, b, input + k, streams, password)?
+            s.parts.push(move u)
+        }
+        s.probs = Vec.filled(258, HALF)
+        s.range = 0
+        s.before = 0
+        return s.open_main(b, input, false, streams, password)?
+    }
+    s.filter = b.coders[last].filter()
+    if s.filter is .Some(.Delta { distance }) { s.past = Vec.filled(distance, 0u8) }
+    if s.filter is .None { s.open_main(b, last, true, streams, password)? } else { s.open_main(b, input, false, streams, password)? }
+}
+
+/// The data that waits to be used.
+pub fn Source.piece(s: Source) -> [u8] from { s } {
+    if s.direct() { s.main.piece() } else { s.out.view_range(s.at, s.ready) }
+}
+
+pub fn Source.used(mut s: Source, n: u64) {
+    if s.direct() { s.main.used(n) } else { s.at += n }
+    if s.left != NONE { s.left -= n }
+}
+
+/// How much is still to come, with what waits now.
+pub fn Source.left(s: Source) -> u64 { s.left }
+
+priv fn Source.direct(s: Source) -> bool { s.filter is .None && s.parts.is_empty() && !s.chunks.active() && !s.rar.active() }
+
+/// Gets the next piece; the one before must be used up. It is empty only at the end.
+pub fn Source.next(mut s: Source, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    if s.direct() {
+        s.main.next(d)?
+        if !s.main.piece().is_empty() { return }
+        if s.left == NONE { s.left = 0 }
+        if s.left > 0 { fail Failed { message: "the packed data ends too early" } }
+        return
+    }
+    s.out.consume(s.ready)
+    s.base += s.ready
+    s.at = 0
+    s.ready = 0
+    if s.left == 0 { return }
+    if !s.parts.is_empty() { return s.join(d)? }
+    if s.chunks.active() {
+        s.chunks.more(d, mut s.out)?
+        s.ready = s.out.len()
+        if s.ready == 0 {
+            if s.left != NONE { fail Failed { message: "the packed data ends too early" } }
+            s.left = 0
+        }
+        return
+    }
+    if s.rar.active() {
+        s.rar.more(d, mut s.out)?
+        s.ready = s.out.len()
+        if s.ready == 0 { s.left = 0 }
+        return
+    }
+    while s.ready == 0 {
+        s.main.next(d)?
+        let n = s.main.piece().len()
+        if n == 0 {
+            // What the filter waited for does not come: the rest stays as it is.
+            s.ready = s.out.len()
+            if s.ready == 0 { fail Failed { message: "the packed data ends too early" } }
+            return
+        }
+        s.out.push_bytes(s.main.piece())
+        s.main.used(n)
+        if s.filter is .Some(f) {
+            let g = f
+            let all = s.out.len()
+            s.ready = g.undo(mut s.out.slice_mut(0, all), s.base, mut s.past)
+            s.filter = .Some(g)
+        }
+    }
+}
+
+/// Checks that nothing follows the last byte.
+pub fn Source.finish(mut s: Source, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    if s.chunks.active() { return s.chunks.finish()? }
+    // Its files are checked one by one, together with their data.
+    if s.rar.active() { return }
+    s.main.finish(d)?
+}
+
+// BCJ2: calls and jumps are kept apart, with a coded decision for each.
+
+priv fn Unpacker.byte(mut u: Unpacker, d: Disk) -> u8 needs { Watch, std.sys.Fs } fails { Failed } {
+    if u.piece().is_empty() {
+        u.next(d)?
+        if u.piece().is_empty() { fail Failed { message: "the packed data ends too early" } }
+    }
+    let v = u.piece()[0]
+    u.used(1)
+    v
+}
+
+@overflow(wrap)
+priv fn Source.decide(mut s: Source, d: Disk, k: u64) -> bool needs { Watch, std.sys.Fs } fails { Failed } {
+    if s.range == 0 {
+        s.range = 0xffff_ffff
+        for _ in 0..5 { s.code = (s.code << 8) | s.parts[2].byte(d)?.to_u32() }
+    }
+    if s.range < 0x100_0000 {
+        s.range <<= 8
+        s.code = (s.code << 8) | s.parts[2].byte(d)?.to_u32()
+    }
+    let p = s.probs[k].to_u32()
+    let bound = (s.range >> 11) * p
+    if s.code < bound {
+        s.range = bound
+        s.probs[k] = (p + ((2048 - p) >> 5)).to_u16()
+        return false
+    }
+    s.range -= bound
+    s.code -= bound
+    s.probs[k] = (p - (p >> 5)).to_u16()
+    true
+}
+
+@overflow(wrap)
+priv fn Source.join(mut s: Source, d: Disk) needs { Watch, std.sys.Fs } fails { Failed } {
+    while s.out.len() < 65_536 && s.out.len() < s.left {
+        if s.main.piece().is_empty() {
+            s.main.next(d)?
+            if s.main.piece().is_empty() { fail Failed { message: "the packed data ends too early" } }
+        }
+        let n: u64 = 0
+        let b: u8 = 0
+        let found = false
+        let piece = s.main.piece()
+        let most = std.num.min(piece.len(), s.left - s.out.len())
+        while n < most && !found {
+            b = piece[n]
+            n += 1
+            found = b & 0xfe == 0xe8 || (s.before == 0x0f && b & 0xf0 == 0x80)
+            if !found { s.before = b }
+        }
+        s.out.push_bytes(piece[0..n])
+        s.main.used(n)
+        if !found || s.out.len() == s.left { continue }
+        let k = if b == 0xe8 { s.before.to_u64() } else if b == 0xe9 { 256 } else { 257 }
+        s.before = b
+        if !s.decide(d, k)? { continue }
+        let part: u64 = if b == 0xe8 { 0 } else { 1 }
+        let to: u32 = 0
+        for _ in 0..4 { to = (to << 8) | s.parts[part].byte(d)?.to_u32() }
+        to -= (s.base + s.out.len()).to_u32() + 4
+        let room = std.num.min(4, s.left - s.out.len())
+        for i in 0..room { s.out.push_byte((to >> (8 * i.to_u32())).to_u8()) }
+        s.before = (to >> 24).to_u8()
+    }
+    s.ready = s.out.len()
+}
+
+// How the coders of a block fit together.
+
+pub const BCJ2: u64 = 0x0303_011b
+
+pub fn Block.first_input(b: Block, coder: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..coder { n += b.coders[i].inputs }
+    n
+}
+
+pub fn Coder.method(c: Coder) -> Option<Method> {
+    match c.id {
+        0 => .Some(.Stored),
+        0x21 => .Some(.Lzma2),
+        0x03_0101 => .Some(.Lzma),
+        0x04_0108 => .Some(.Deflate),
+        0x04_0109 => .Some(.Deflate64),
+        0x04_0202 => .Some(.Bzip2),
+        0x04f7_1101 => .Some(.Zstd),
+        0x03_0401 => .Some(.Ppmd),
+        _ => .None,
+    }
+}
+
+pub fn Coder.filter(c: Coder) -> Option<Filter> {
+    match c.id {
+        3 => if c.props.len() == 1 { .Some(.Delta { distance: c.props[0].to_u64() + 1 }) } else { .None },
+        4 | 0x0303_0103 => .Some(.X86 { mask: 0, last: 0xffff_fffb }),
+        5 | 0x0303_0205 => .Some(.PowerPc),
+        6 | 0x0303_0401 => .Some(.Ia64),
+        7 | 0x0303_0501 => .Some(.Arm),
+        8 | 0x0303_0701 => .Some(.Thumb),
+        9 | 0x0303_0805 => .Some(.Sparc),
+        10 => if c.props.is_empty() { .Some(.Arm64) } else { .None },
+        11 => if c.props.is_empty() { .Some(.RiscV) } else { .None },
+        0x02_0302 => .Some(.Swap { size: 2 }),
+        0x02_0304 => .Some(.Swap { size: 4 }),
+        _ => .None,
+    }
+}
+
+/// Why this program cannot unpack the block; empty when it can.
+pub fn Block.problem(b: Block) -> str {
+    let last = b.last_coder()
+    let input = b.first_input(last)
+    let c = b.coders[last]
+    let fits = if c.id == BCJ2 {
+        c.inputs == 4 && b.is_packed(input) && b.is_packed(input + 1) && b.is_packed(input + 2) && b.is_packed(input + 3)
+    } else if c.id == AES {
+        c.inputs == 1 && b.packed.contains(input)
+    } else if c.filter() is .None {
+        c.inputs == 1 && !(c.method() is .None) && b.is_stored(input)
+    } else {
+        c.inputs == 1 && b.is_packed(input)
+    }
+    if fits { "" } else { "its combination of methods is not supported" }
+}
+
+/// Whether `input` reads a packed stream, directly or through one method.
+pub fn Block.is_packed(b: Block, input: u64) -> bool {
+    if b.is_stored(input) { return true }
+    let from = b.behind(input)
+    from < b.coders.len() && b.coders[from].inputs == 1 && !(b.coders[from].method() is .None) && b.is_stored(b.first_input(from))
+}
+
+pub const AES: u64 = 0x06f1_0701
+
+/// Whether `input` reads a packed stream as it is in the file, or an encrypted one.
+pub fn Block.is_stored(b: Block, input: u64) -> bool {
+    if b.packed.contains(input) { return true }
+    let from = b.behind(input)
+    from < b.coders.len() && b.coders[from].id == AES && b.packed.contains(b.first_input(from))
+}
+
+pub fn Block.is_encrypted(b: Block) -> bool { b.coders.any({ c => c.id == AES }) }
+
+/// The coder that feeds `input`.
+pub fn Block.behind(b: Block, input: u64) -> u64 {
+    for p in b.binds { if p.0 == input { return p.1 } }
+    NONE
+}
+
+pub fn Block.stream(b: Block, input: u64, streams: Vec<(u64, u64)>) -> (u64, u64) {
+    let k: u64 = 0
+    while b.packed[k] != input { k += 1 }
+    streams[b.first + k]
+}
+
+priv fn Source.open_main(mut s: Source, b: Block, k: u64, coder: bool, streams: Vec<(u64, u64)>, password: Option<str>) fails { Failed } {
+    let u = std.mem.replace(mut s.main, Unpacker.none())
+    let failed: Option<Failed> = try {
+        if coder { s.open_coder(mut u, b, k, streams, password)? } else { s.open_input(mut u, b, k, streams, password)? }
+        .None
+    } catch { x => .Some(x) }
+    s.main = move u
+    if failed is .Some(x) { fail Failed { message: x.message.clone() } }
+}
+
+priv fn Source.open_input(mut s: Source, mut u: Unpacker, b: Block, input: u64, streams: Vec<(u64, u64)>, password: Option<str>) fails { Failed } {
+    if !b.is_stored(input) { return s.open_coder(mut u, b, b.behind(input), streams, password)? }
+    let len = if b.packed.contains(input) { b.stream(input, streams).1 } else { b.sizes[b.behind(input)] }
+    u.open(.Stored, s.feed(b, input, streams, password)?, len, NO_PROPS)?
+}
+
+priv fn Source.open_coder(mut s: Source, mut u: Unpacker, b: Block, coder: u64, streams: Vec<(u64, u64)>, password: Option<str>) fails { Failed } {
+    // Small data is often only encrypted.
+    if b.coders[coder].id == AES { return u.open(.Stored, s.decrypt(b, coder, streams, password)?, b.sizes[coder], NO_PROPS)? }
+    let feed = s.feed(b, b.first_input(coder), streams, password)?
+    u.open(b.coders[coder].method() ?? .Stored, move feed, b.sizes[coder], b.coders[coder].props)?
+}
+
+/// The packed stream behind `input`, with its encryption taken off.
+priv fn Source.feed(mut s: Source, b: Block, input: u64, streams: Vec<(u64, u64)>, password: Option<str>) -> Feed fails { Failed } {
+    if b.packed.contains(input) {
+        let (at, len) = b.stream(input, streams)
+        return Feed.plain(at, len)
+    }
+    s.decrypt(b, b.behind(input), streams, password)?
+}
+
+priv fn Source.decrypt(mut s: Source, b: Block, from: u64, streams: Vec<(u64, u64)>, password: Option<str>) -> Feed fails { Failed } {
+    let (at, len) = b.stream(b.first_input(from), streams)
+    let .Some(word) = password else { fail password_needed() }
+    // Two bytes with the sizes, then the salt and the start vector.
+    let p = b.coders[from].props.view_of()
+    if p.len() < 2 || len % 16 != 0 || b.sizes[from] > len { fail damaged() }
+    let salt = (p[0] >> 7).to_u64() + (p[1] >> 4).to_u64()
+    let iv = (p[0] >> 6 & 1).to_u64() + (p[1] & 15).to_u64()
+    let power = (p[0] & 63).to_u64()
+    if p.len() != 2 + salt + iv || (power > 24 && power != 63) { fail damaged() }
+    let start: [u8; 16] = [0; 16]
+    for k in 0..iv { start[k] = p[2 + salt + k] }
+    let id: Vec<u8> = [power.to_u8()]
+    id.push_bytes(p[2..2 + salt])
+    let key: [u8; 32] = [0; 32]
+    let known = false
+    for (i, k) in s.keys { if i.view_of() == id.view_of() { key = k; known = true } }
+    if !known {
+        key = sevenz_key(word, p[2..2 + salt], power)
+        s.keys.push((id, key))
+    }
+    Feed { parts: [(at, len)], crypt: .Some(Crypt.cbc(key, start)), len: b.sizes[from] }
+}

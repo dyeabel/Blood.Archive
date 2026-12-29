@@ -1,0 +1,4 @@
+# Blood and Clang, see README.md
+/.tools/
+*.exe
+__pycache__/
