@@ -62,7 +62,8 @@ jobs:
           curl -fsSL --retry 3 -o "$dl/blood.zip" "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-windows-x86_64.zip"
           curl -fsSL --retry 3 -o "$dl/llvm.tar.zst" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM/clang%2Bllvm-$LLVM-x86_64-pc-windows-msvc.tar.zst"
           printf '%s  %s\n' "$BLOOD_SHA" "$dl/blood.zip" "$LLVM_SHA" "$dl/llvm.tar.zst" | sha256sum -c
-          unzip -q "$dl/blood.zip" -d .tools/blood
+          # Git Bash has no unzip here, and the tar of Windows reads ZIP.
+          /c/Windows/System32/tar.exe -xf "$dl/blood.zip" -C .tools/blood
           # The archive looks back further than zstd allows by itself.
           zstd -dc --long=31 "$dl/llvm.tar.zst" | tar x -C .tools/llvm --strip-components=1 --wildcards '*/bin/clang.exe' '*/bin/lld-link.exe' '*/lib/clang/*/include/*'
 
