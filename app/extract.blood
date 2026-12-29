@@ -30,6 +30,8 @@ priv struct Job {
     left: u64
     /// Paths already written, in lower case: two such names are one file on Windows.
     written: Set<str>
+    /// The files by their names in the archive. An archive can have several versions of a file, and the last one counts.
+    versions: Map<str, Version>
     /// Folders that exist and are not links.
     folders: Set<str>
     /// Hard links, which are copies of files that have to be complete first.
@@ -37,11 +39,12 @@ priv struct Job {
     report: Report
 }
 
+priv struct Version { path: str, size: u64, link: bool }
+
 /// Extracts everything in `archive`, except what the report counts as skipped.
 pub fn extract(archive: str, opts: ExtractOptions) -> Report needs { Watch, Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Failed } {
     let a = Archive.open_quick(archive, opts.open)?
     defer Archive.close(move a)
-    std.sys.Fs.make_dir_all(opts.dest) catch { e => fail io_failed(e) }
     let job = Job {
         dest: opts.dest.clone(),
         existing: opts.existing,
@@ -50,15 +53,21 @@ pub fn extract(archive: str, opts: ExtractOptions) -> Report needs { Watch, Host
         zone: read_zone(archive),
         left: opts.limit ?? default_limit(a.disk.size()),
         written: Set.new<str>(),
+        versions: Map.new(),
         folders: Set.new<str>(),
         links: [],
         report: Report {},
     }
     for name in opts.only { let _ = job.only.insert(std.text.lower(plain_name(name))) }
-    if a.index.format.is_packed_tar() { extract_walk(mut job, a.disk, a.index)? } else { extract_all(mut job, a.disk, a.index)? }
-    for name in opts.only {
-        if !job.found.contains(std.text.lower(plain_name(name))) { fail Failed { message: "${printable(name)} is not in the archive" } }
+    if !opts.only.is_empty() {
+        // A name that is not there is noticed before anything is written, for which a compressed TAR is read twice.
+        if a.index.format.is_packed_tar() { for e in tar_entries(a.disk, a.index.format)? { let _ = job.wanted(e.name) } } else { for e in a.index.entries { let _ = job.wanted(e.name) } }
+        for name in opts.only {
+            if !job.found.contains(std.text.lower(plain_name(name))) { fail Failed { message: "${printable(name)} is not in the archive" } }
+        }
     }
+    std.sys.Fs.make_dir_all(opts.dest) catch { e => fail io_failed(e) }
+    if a.index.format.is_packed_tar() { extract_walk(mut job, a.disk, a.index)? } else { extract_all(mut job, a.disk, a.index)? }
     for (e, path) in job.links { copy_link(mut job, e, path) catch { x => fail of_entry(e, x) } }
     job.report
 }
@@ -70,9 +79,11 @@ priv struct Share { entries: Vec<(u64, str)>, size: u64 }
 priv fn extract_all(mut job: Job, d: Disk, x: Index) needs { Host, Watch, std.sys.Fs, std.tasks.Tasks } fails { Failed } {
     let shares: Vec<Share> = []
     let chained: Vec<(u64, str)> = []
+    let last: Map<str, u64> = Map.new()
     for i in 0..x.entries.len() {
         let e = x.entries[i]
         let .Some(path) = target(mut job, e)? else { continue }
+        let _ = last.insert(path.clone(), i)
         if e.link {
             job.links.push((e.clone(), path))
             continue
@@ -90,6 +101,10 @@ priv fn extract_all(mut job: Job, d: Disk, x: Index) needs { Host, Watch, std.sy
         }
         shares[k - 1].size += e.size
         shares[k - 1].entries.push((i, path))
+    }
+    if job.report.older > 0 {
+        for s in 0..shares.len() { shares[s].entries = shares[s].entries.filter({ p => is_last(last, p.1, p.0) }) }
+        chained = chained.filter({ p => is_last(last, p.1, p.0) })
     }
     let paths = d.paths()
     let zone = job.zone.clone()
@@ -111,6 +126,8 @@ priv fn extract_all(mut job: Job, d: Disk, x: Index) needs { Host, Watch, std.sy
         }
     }
 }
+
+priv fn is_last(last: Map<str, u64>, path: str, i: u64) -> bool { match try last.get(path) { .Ok(n) => n == i, .Err(_) => false } }
 
 /// The numbers of `places` in the order that is quickest to read.
 pub fn by_place(places: Vec<(u64, u64)>) -> Vec<u64> {
@@ -204,13 +221,37 @@ priv fn target(mut job: Job, e: Entry) -> Option<str> needs { Host, Watch, std.s
         job.report.skip(e.name, why)
         return .None
     }
+    // A file that `tar` was given twice is a link to itself the second time.
+    if e.link && plain_name(e.target) == plain_name(e.name) && (try job.versions.get(plain_name(e.name))) is .Ok(_) { return .None }
     let path = place(mut job, e.name, e.folder)?
     if e.folder { return .None }
     if path is .Some(_) && e.size != NONE {
         if e.size > job.left { fail Failed { message: "${printable(e.name)}: more data than the size limit allows" } }
         job.left -= e.size
     }
+    if path is .Some(p) { job.note_version(e, p) }
     path
+}
+
+/// Remembers the entry, and forgets the version before it. A hard link to that one would get the wrong content now.
+priv fn Job.note_version(mut job: Job, e: Entry, path: str) {
+    let name = plain_name(e.name)
+    if (try job.versions.get(name)) is .Ok(v) {
+        job.report.older += 1
+        if !v.link {
+            job.report.files -= 1
+            if v.size != NONE { job.report.bytes -= v.size }
+        }
+        let links: Vec<(Entry, str)> = []
+        for (l, to) in job.links {
+            if to == path { continue }
+            if plain_name(l.target) != name { links.push((l.clone(), to.clone())); continue }
+            job.report.skip(l.name, "the version of the file that it repeats was replaced")
+            let _ = job.written.remove(std.text.lower(to))
+        }
+        job.links = move links
+    }
+    let _ = job.versions.insert(name, Version { path: path.clone(), size: e.size, link: e.link })
 }
 
 /// Writes the entry that `r` has open to `path`, and returns its size. When only the end of the data tells the
@@ -267,6 +308,7 @@ priv fn place(mut job: Job, raw: str, folder: bool) -> Option<str> needs { Host,
     }
     if folder { return .Some(path) }
     path = std.path.join_in(std.path.host_flavor(), path, parts[depth])
+    if (try job.versions.get(plain_name(raw))) is .Ok(v) { return .Some(v.path.clone()) }
     if job.written.contains(std.text.lower(path)) {
         job.report.skip(raw, "another entry has the same name")
         return .None

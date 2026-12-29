@@ -15,6 +15,8 @@ pub struct Report {
     pub skipped: u64 = 0
     /// Files that were there already and stayed.
     pub left: u64 = 0
+    /// Entries that a later one with the same name takes the place of.
+    pub older: u64 = 0
     /// What a person should know about the skipped entries.
     pub notes: Vec<str> = []
 }

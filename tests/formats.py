@@ -91,6 +91,12 @@ text = files["in/text.txt"]
 (work / "text.txt.xz").write_bytes(lzma.compress(text))
 for n, inner in [("text.txt.gz", "text.txt"), ("text.bz2", "text"), ("text.txt.xz", "text.txt")]: cases.append((n, work / n, None, {inner: text}))
 
+# Made by RAR 7.30 from what is in in.zip, as there is no free program that writes RAR.
+samples = HERE / "samples"
+with zipfile.ZipFile(samples / "in.zip") as z: in_rar = {n: z.read(n) for n in z.namelist()}
+for p in sorted(samples.glob("*.rar")):
+    if ".part" not in p.name or ".part1." in p.name: cases.append((p.name, p, "secret" if "password" in p.name else None, in_rar))
+
 
 def run(case):
     name, archive, password, want = case

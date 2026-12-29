@@ -399,6 +399,23 @@ test "another program is run, and stopped when the job is" {
     } }
 }
 
+// Needs the Rar.exe of WinRAR; elsewhere there is nothing to try. RAR_EXE can say where it is.
+test "one file goes into a RAR alone, a folder with everything in it" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows, arc.Watch.Nobody } {
+        let rar = std.sys.Env.var_non_empty("RAR_EXE") ?? "C:\\Program Files\\WinRAR\\Rar.exe"
+        if (try std.sys.Fs.exists(rar)) is .Ok(true) {
+            let dir = fresh("rar")
+            put(joined(dir, "in\\sub\\a.txt"), "another")
+            for (input, files) in [("in\\a.txt", 1u64), ("in", 3)] {
+                let to = joined(dir, "$files.rar")
+                let r = pack_rar(rar, [joined(dir, input)], to, Plan { format: .Rar }, "")?
+                assert r.files == files && r.skipped == 0
+            }
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+    } }
+}
+
 test "only one window prepares an update" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows } {
         let dir = fresh("lock")

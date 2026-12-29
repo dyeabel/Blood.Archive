@@ -279,7 +279,8 @@ priv fn finish(r: arc.Report, done: str, where: str, time: std.time.Duration) ->
     for n in r.notes { std.sys.Stdio.eprintln(n) }
     if r.skipped > r.notes.len() { std.sys.Stdio.eprintln("and ${r.skipped - r.notes.len()} more") }
     let left = if r.left > 0 { ", left ${r.left} that existed" } else { "" }
+    let older = if r.older == 1 { ", passed over 1 older version" } else if r.older > 1 { ", passed over ${r.older} older versions" } else { "" }
     let skipped = if r.skipped > 0 { ", skipped ${r.skipped}" } else { "" }
-    arc.say("$done ${arc.printable(where)}: ${r.files} files (${arc.human(r.bytes)})$left$skipped in ${arc.millis(time)} ms, ${arc.speed(r.bytes, time)}")
+    arc.say("$done ${arc.printable(where)}: ${r.files} files (${arc.human(r.bytes)})$left$older$skipped in ${arc.millis(time)} ms, ${arc.speed(r.bytes, time)}")
     if r.skipped == 0 { 0 } else { 1 }
 }

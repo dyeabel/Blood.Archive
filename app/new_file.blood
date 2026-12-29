@@ -71,15 +71,19 @@ pub fn NewFile.abort(move f: NewFile) needs { Watch, std.sys.Fs } {
 pub fn NewFile.commit(move f: NewFile) needs { Watch, std.sys.Fs } fails { Failed } {
     let temps = f.temps()
     let NewFile { fd, temp: _, path, part_size: _ } = move f
+    let named: Vec<str> = []
     try {
         std.sys.Fs.close(move fd)?
         for k in 0..temps.len() {
             let name = if temps.len() == 1 { path.clone() } else { part_name(path, k + 1) }
             std.sys.Fs.rename_os(std.path.OsPath.from_str(temps[k]), std.path.OsPath.from_str(name))?
+            named.push(name)
         }
     } catch {
         e => {
+            // Some of the parts are no archive.
             for t in temps { let _ = try std.sys.Fs.remove(t) }
+            for n in named { let _ = try std.sys.Fs.remove(n) }
             fail io_failed(e)
         },
     }

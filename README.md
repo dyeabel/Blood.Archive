@@ -28,7 +28,7 @@ It is a rewrite of [RS.Archive](https://github.com/dyeabel/RS.Archive), which do
 - **Edit in place.** Open a file from an archive in your editor. When you save it, it can go back into the archive.
 - **Many at once.** Extract a pile of archives in one go, each into its own folder.
 - **Explorer.** Nine commands in the right-click menu. They are off until you turn them on in the installer or in Settings, and turning them off removes them again.
-- **Leaves no mess.** Files are written under a temporary name first. A damaged archive or a cancelled job leaves no half files behind.
+- **Leaves no mess.** Files are written under a temporary name first. A damaged archive or a cancelled job leaves no half files behind. An archive in parts is replaced as a whole or not at all; if the power fails in between, the old parts are still there as `….001.old`.
 - **Careful with strangers.** Names that lead out of the folder are refused, links are not followed, and an archive that unpacks to far too much is stopped.
 
 | | |
@@ -114,7 +114,7 @@ blood-archive update photos.zip D:/Photos
 blood-archive extract disc.iso -o disc
 ```
 
-`--help` explains every command. The exit code is 0 when everything was done, 1 when something failed or was skipped, and 2 for wrong usage.
+`--help` explains every command. When an archive has several versions of a file, the last one is extracted. The exit code is 0 when everything was done, 1 when something failed or was skipped, and 2 for wrong usage.
 
 With a folder `data` next to it, the program is portable and keeps its settings there. Otherwise they are in `%LOCALAPPDATA%\Blood.Archive`. Unless you turn it off in Settings, the window looks for a new version in this repository when it starts.
 
@@ -124,14 +124,14 @@ Home-made codecs deserve some distrust, so they are checked against programs tha
 
 | Check | |
 |---|---|
-| Archives by other programs, in every supported method | 43 of 43 come out unchanged |
+| Archives by other programs, in every supported method, nine of them by WinRAR 7.30 | 52 of 52 come out unchanged |
 | Archives made here, read by 7-Zip, Python and others | 48 of 48 |
 | Filters of 7z and XZ | 27 of 27 |
 | Images, installers and RAR samples against RS.Archive | 23 of 23 the same |
 | Damaged at random | 9,905 files, no crash and no hang |
 | The real window, driven by messages | 10 of 10 jobs |
 
-**Not proven yet:** some rare kinds of RAR for want of samples (PPMd and filters of RAR 3, filters of RAR 5, complete sets of parts, RAR 7), dragging files out of the window, the menu in Explorer in daily use, and an update over the network.
+**Not proven yet:** some rare kinds of RAR for want of samples (PPMd and filters of RAR 3, the ARM filter of RAR 5, the method of RAR 7 for huge dictionaries), dragging files out of the window, the menu in Explorer in daily use, and an update over the network.
 
 ```sh
 bash tests/both.sh             # builds both programs and runs the unit tests

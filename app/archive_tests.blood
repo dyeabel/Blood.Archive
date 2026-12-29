@@ -116,3 +116,24 @@ test "damaged new data does not replace an archive" {
         assert (try verify_change(["/bad.zip"], a.index, p, OpenOptions {})) is .Err(_)
     }
 }
+
+test "an entry that is not there is noticed before anything is written" {
+    provide { Watch.Nobody, Kernel, Host.Windows, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.sys.write_text("/a.txt", "hello")?
+        for archive in ["/x.zip", "/x.7z", "/x.tar", "/x.tgz"] {
+            let _ = create(archive, ["/a.txt"], CreateOptions {})?
+            assert (try extract(archive, ExtractOptions { dest: "/out", only: ["a.txt", "b.txt"] })) is .Err(f) && f.message == "b.txt is not in the archive"
+            assert kind_at("/out")? is .None
+        }
+    }
+}
+
+test "what is left of an interrupted change stays" {
+    provide { Watch.Nobody, Kernel, Host.Windows, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.sys.write_text("/a.txt", "hello")?
+        std.sys.write_text("/x.zip.001", "new")?
+        std.sys.write_text("/x.zip.001.old", "old")?
+        assert (try create("/x.zip", ["/a.txt"], CreateOptions { part_size: .Some(100), overwrite: true })) is .Err(f) && f.message.contains("x.zip.001.old")
+        assert std.sys.Fs.read_text("/x.zip.001")? == "new" && std.sys.Fs.read_text("/x.zip.001.old")? == "old"
+    }
+}

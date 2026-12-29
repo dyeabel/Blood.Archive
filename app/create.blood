@@ -24,6 +24,7 @@ pub fn create(archive: str, inputs: Vec<str>, opts: CreateOptions) -> Report nee
     for f in old {
         if !(kind_at(f)? is .Some(.File)) { fail Failed { message: "${printable(f)} is not a file" } }
         if !opts.overwrite { fail Failed { message: "${printable(f)} exists already" } }
+        if opts.part_size is .Some(_) && !(kind_at("$f.old")? is .None) { fail Failed { message: "${printable(f)}.old is in the way, perhaps from an interrupted run; move or delete it first" } }
         if own_id(f)? is .Some(id) { own.push(id) }
     }
     let report = Report {}
@@ -46,14 +47,28 @@ pub fn create(archive: str, inputs: Vec<str>, opts: CreateOptions) -> Report nee
         NewFile.abort(move out)
         fail Failed { message: e.message.clone() }
     }
-    let count = out.temps().len()
-    NewFile.commit(move out)?
-    // Parts of an older and longer archive would be taken for parts of this one.
-    let new: Set<str> = Set.new<str>()
-    if count == 1 { let _ = new.insert(std.text.lower(archive)) } else { for k in 0..count { let _ = new.insert(std.text.lower(part_name(archive, k + 1))) } }
-    for f in old { if !new.contains(std.text.lower(f)) { std.sys.Fs.remove(f) catch { e => fail io_failed(e) } } }
+    // Without parts there is only one file, and its name changes hands in one step.
+    if opts.part_size is .None { NewFile.commit(move out)?; return report }
+    // Parts cannot be replaced all at once, so the old ones wait beside them until the new ones are complete.
+    let aside: Vec<str> = []
+    let stuck: Option<Failed> = try {
+        for f in old {
+            std.sys.Fs.rename(f, "$f.old") catch { e => fail io_failed(e) }
+            aside.push(f.clone())
+        }
+        .None
+    } catch { e => .Some(e) }
+    if stuck is .Some(e) {
+        NewFile.abort(move out)
+        put_back(aside)
+        fail Failed { message: e.message.clone() }
+    }
+    NewFile.commit(move out) catch { e => { put_back(aside); fail e } }
+    for f in aside { std.sys.Fs.remove("$f.old") catch { e => fail io_failed(e) } }
     report
 }
+
+priv fn put_back(files: Vec<str>) needs { std.sys.Fs } { for f in files { let _ = try std.sys.Fs.rename("$f.old", f) } }
 
 /// The files that a new archive takes the place of; one in parts also of all parts with its name, even when some are missing.
 priv fn old_files(archive: str, in_parts: bool) -> Vec<str> needs { Watch, std.sys.Fs } fails { Failed } {

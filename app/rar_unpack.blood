@@ -108,6 +108,7 @@ pub fn Rar.more(mut r: Rar, d: Disk, mut out: std.bytes.Bytes) needs { Watch, st
         let size = r.files[r.k].size
         if !out.is_empty() && !(r.open && size != NONE && r.given >= size) { return }
         if !r.open { r.open_file()? }
+        if r.ended { r.end_file(mut out)?; continue }
         if r.files[r.k].method == 0 {
             if r.input.at >= r.input.real && r.input.left > 0 { r.input.fill(d)? }
             let n = r.input.real - std.num.min(r.input.at, r.input.real)
@@ -180,7 +181,8 @@ priv fn Rar.open_file(mut r: Rar) fails { Failed } {
     r.last = false
     r.unpacked = 0
     r.given = 0
-    r.ended = false
+    // An empty file in a solid archive has no packed data at all.
+    r.ended = r.input.left == 0
     r.filters.clear()
     r.hold.clear()
     r.blake = Blake2sp.new()

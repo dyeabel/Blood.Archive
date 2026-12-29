@@ -3,8 +3,9 @@
 python -I tests/hostile.py [blood-archive.exe] [rsarchive.exe]
 RS.Archive is compared with only when it is there.
 """
-import io, os, random, shutil, stat, struct, subprocess, sys, tarfile, tempfile, unittest, zipfile, zlib
+import ctypes, gzip, io, os, random, shutil, stat, struct, subprocess, sys, tarfile, tempfile, unittest, warnings, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,6 +92,19 @@ def seven_zip(folder, names, *options):
         (folder / name).write_bytes(data)
     subprocess.run([str(SEVEN), "a", "-bso0", "-bsp0", *options, str(folder / "s.7z"), "."], cwd=folder, check=True)
     return (folder / "s.7z").read_bytes()
+
+
+@contextmanager
+def open_alone(path):
+    """Holds a file as most programs do: others may read it, but not rename or delete it."""
+    fd = ctypes.windll.kernel32.CreateFileW
+    fd.restype = ctypes.c_void_p
+    handle = fd(str(path), 0x80000000, 1, None, 3, 0, None)
+    assert handle != ctypes.c_void_p(-1).value
+    try:
+        yield
+    finally:
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
 def snapshot(folder):
@@ -351,6 +365,77 @@ class Case(unittest.TestCase):
         self.assertEqual(code, 0, err)
         with tarfile.open(archive) as t:
             self.assertEqual([(m.name, t.extractfile(m).read()) for m in t], [("f", b"old"), ("h", b"g"), ("f", b"newer")])
+
+    def test_parts_are_replaced_as_a_whole_or_not_at_all(self):
+        archive = self.dir / "s.zip"
+        for name in "ab":
+            (self.dir / name).write_bytes(random.Random(name).randbytes(5000))
+        self.assertEqual(run("create", archive, self.dir / "a", "--volume-size", "2K")[0], 0)
+        old = snapshot(self.dir)
+        # Another program reads the second part, and lets nobody rename it.
+        with open_alone(self.dir / "s.zip.002"):
+            self.assertEqual(run("create", archive, self.dir / "b", "--volume-size", "2K", "--overwrite")[0], 1)
+        self.assertEqual(snapshot(self.dir), old)
+        self.assertEqual(run("create", archive, self.dir / "b", "--volume-size", "2K", "--overwrite")[0], 0)
+        self.assertEqual(run("test", self.dir / "s.zip.001")[0], 0)
+        self.assertEqual(set(snapshot(self.dir)), set(old))
+
+    def test_the_last_version_of_a_file_counts(self):
+        entries = [("f.txt", b"old"), ("g", b"g"), ("f.txt", b"newer")]
+        many = [("m/%d" % i, b"x" * 9) for i in range(300)]  # so that the versions are in the hands of several threads
+        tar = tar_bytes(entries + many + entries[:1])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            archives = (tar, gzip.compress(tar), zip_bytes(entries + many + entries[:1]), sevenz_bytes(entries + many + entries[:1]))
+        for data in archives:
+            shutil.rmtree(self.dest, True)
+            for option, name in (("--overwrite", "f.txt"), ("--overwrite", "f.txt"), ("--keep-both", "f (2).txt")):
+                (self.dir / "x.bin").write_bytes(data)
+                code, out, err = run("extract", self.dir / "x.bin", "-o", self.dest, "--entry", "f.txt", "--entry", "g", option)
+                self.assertEqual((code, (self.dest / name).read_bytes()), (0, b"old"), err)
+                self.assertIn("2 files (4 B), passed over 2 older versions", out)
+            self.assertFalse((self.dest / "f (3).txt").exists())
+            self.assertEqual(self.extract(data, "--overwrite")[0], 0)
+            self.assertEqual((self.dest / "f.txt").read_bytes(), b"old")
+
+    def test_a_file_that_was_packed_twice_stays(self):
+        # `tar cf x.tar f f` of GNU stores the second one as a link to the first.
+        for ending in ("", "gz"):
+            out = io.BytesIO()
+            with tarfile.open(fileobj=out, mode="w:" + ending) as t:
+                i = tarfile.TarInfo("f")
+                i.size = 3
+                t.addfile(i, io.BytesIO(b"abc"))
+                i = tarfile.TarInfo("f")
+                i.type, i.linkname = tarfile.LNKTYPE, "f"
+                t.addfile(i)
+            code, err = self.extract(out.getvalue(), "--overwrite")
+            self.assertEqual((code, snapshot(self.dest)), (0, {"f": b"abc"}), err)
+
+    def test_read_only_parts_are_replaced(self):
+        archive = self.dir / "s.zip"
+        (self.dir / "a").write_bytes(random.Random(1).randbytes(5000))
+        self.assertEqual(run("create", archive, self.dir / "a", "--volume-size", "2K")[0], 0)
+        names = set(snapshot(self.dir))
+        for p in self.dir.glob("s.zip.*"):
+            p.chmod(stat.S_IREAD)
+        code, _, err = run("create", archive, self.dir / "a", "--volume-size", "2K", "--overwrite")
+        self.assertEqual((code, set(snapshot(self.dir))), (0, names), err)
+
+    def test_a_link_does_not_get_a_later_version(self):
+        archive = self.dir / "x.bin"
+        for ending in ("", "gz"):
+            out = io.BytesIO()
+            with tarfile.open(fileobj=out, mode="w:" + ending) as t:
+                for name, data, link in (("f", b"old", None), ("h", b"", "f"), ("f", b"newer", None)):
+                    i = tarfile.TarInfo(name)
+                    i.size = len(data)
+                    if link:
+                        i.type, i.linkname = tarfile.LNKTYPE, link
+                    t.addfile(i, io.BytesIO(data))
+            code, err = self.extract(out.getvalue(), "--overwrite")
+            self.assertEqual((code, snapshot(self.dest)), (1, {"f": b"newer"}), err)
+            self.assertIn("skipped h", err)
 
 
 if __name__ == "__main__":

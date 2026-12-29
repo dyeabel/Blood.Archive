@@ -101,9 +101,10 @@ fn one_at_top(archive: str, o: arc.OpenOptions) -> bool needs { arc.Host, arc.Wa
 
 fn told(r: arc.Report, what: str) -> str {
     let left = if r.left > 0 { ", left ${r.left} that existed" } else { "" }
+    let older = if r.older == 1 { ", passed over 1 older version" } else if r.older > 1 { ", passed over ${r.older} older versions" } else { "" }
     let skipped = if r.skipped > 0 { ", skipped ${r.skipped}" } else { "" }
     let size = if r.bytes > 0 { " (${arc.human(r.bytes)})" } else { "" }
-    "$what ${count(r.files, "file", "files")}$size$left$skipped"
+    "$what ${count(r.files, "file", "files")}$size$left$older$skipped"
 }
 
 fn notes_of(r: arc.Report) -> Vec<str> {
@@ -276,8 +277,9 @@ priv fn pack_rar(rar: str, inputs: Vec<str>, output: str, plan: Plan, password: 
     // `rar a` would add to an archive that exists, so it gets a new name first.
     let temp = joined(above(output), ".blood-archive-${Desk.process()}.tmp.rar")
     let c = std.sys.command(rar)
+    // No `-r`: folders are packed whole anyway, and a single file would bring all files with its name from the folders below.
     let level = match plan.level { .Store => "-m0", .Fast => "-m1", .Normal => "-m3", .Maximum => "-m5" }
-    for a in ["a", "-r", "-ep1", "-y", "-idq", level] { std.sys.arg(mut c, a) }
+    for a in ["a", "-ep1", "-y", "-idq", level] { std.sys.arg(mut c, a) }
     if !password.is_empty() { std.sys.arg(mut c, "-p$password") }
     // Everything after it is a file name, even when it starts with a dash.
     std.sys.arg(mut c, "--")
