@@ -1,6 +1,6 @@
 Package {
     name: "arc"
-    version: "0.7.2"
+    version: "0.8.0"
     ffi: Ffi {
         symbols: ["MultiByteToWideChar", "GetOEMCP", "GetUserDefaultLangID", "GetFullPathNameW", "CreateFileW", "ReadFile", "WriteFile", "CloseHandle"]
         windows: Link { libs: ["kernel32"] }

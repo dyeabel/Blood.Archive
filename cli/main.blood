@@ -29,7 +29,7 @@ pub enum LevelName { Store, Fast, Normal, Maximum }
 priv fn LevelName.level(l: LevelName) -> arc.Level { match l { .Store => .Store, .Fast => .Fast, .Normal => .Normal, .Maximum => .Maximum } }
 
 @derive(cli.Command)
-@cli.Command(name: "blood-archive", version: "0.7.2", after_help: "Made by dyeabel, written in Blood after RS.Archive (https://github.com/dyeabel/RS.Archive)")
+@cli.Command(name: "blood-archive", version: "0.8.0", after_help: "Made by dyeabel, written in Blood after RS.Archive (https://github.com/dyeabel/RS.Archive)")
 pub enum Command {
     @cli.Command(help: "Show what an archive contains")
     List {

@@ -1,7 +1,7 @@
 /// The window of the archive program, drawn with Blood's own user interface.
 Package {
     name: "arcwin"
-    version: "0.7.2"
+    version: "0.8.0"
     entry: "arcwin.main"
     windows: Windows { icon: "icon.ico", product: "Blood.Archive", description: "Blood.Archive" }
     deps: [
