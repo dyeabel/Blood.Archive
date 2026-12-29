@@ -93,14 +93,49 @@ jobs:
             size       = $zip.Length
           } | ConvertTo-Json | Set-Content out\blood-archive.json
           Get-Content out\blood-archive.json
-          # Unix line ends, or `sha256sum -c` looks for a file with a carriage return in the name.
-          "$sha  $name`n" | Set-Content -NoNewline out\SHA256SUMS.txt
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$env:VERSION" scripts\installer.iss
+          if ($LASTEXITCODE) { throw 'The installer was not built' }
+          $sums = Get-ChildItem out | Get-FileHash | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)`n" }
+          # Unix line ends, or `sha256sum -c` looks for files with a carriage return in the name.
+          -join $sums | Set-Content -NoNewline out\SHA256SUMS.txt
 
       - name: Unpack the package with the program in it
         run: |
           portable/blood-archive.exe --version
           portable/blood-archive.exe extract out/*.zip -o unpacked
           diff -r portable unpacked
+
+      - name: Install and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Start-Setup($file, $setupArgs) {
+            # It waits for the copy of the uninstaller in the temp folder too.
+            $p = Start-Process $file "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $setupArgs" -PassThru -Wait
+            if ($p.ExitCode) { throw "$file failed: $($p.ExitCode)" }
+          }
+          $dir = "$env:LOCALAPPDATA\Programs\Blood.Archive"
+          $exe = "$dir\blood-archive-desktop.exe"
+          $classes = 'HKCU:\Software\Classes'
+          $links = [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs') | ForEach-Object { "$_\Blood.Archive.lnk" }
+          $menu = "$classes\BloodArchive.File", "$classes\AllFilesystemObjects\shell\Blood.Archive", 'HKCU:\Software\Blood.Archive'
+          function Test-All($paths, $there) {
+            $wrong = $paths | Where-Object { (Test-Path $_) -ne $there }
+            if ($wrong) { throw "$(if ($there) { 'Missing' } else { 'Left behind' }): $wrong" }
+          }
+          $setup = (Get-Item out\*-setup.exe).FullName
+          # Explorer stays as it was unless the user asks for the menu.
+          Start-Setup $setup
+          Test-All (@($exe) + $links) $true
+          Test-All $menu $false
+          # Again over itself, as an update does it.
+          Start-Setup $setup '/TASKS="desktop,explorer"'
+          Test-All $menu $true
+          $command = (Get-ItemProperty "$classes\BloodArchive.File\shell\open\command").'(default)'
+          if ($command -ne "`"$exe`" `"%1`"") { throw "Wrong command: $command" }
+          & "$dir\blood-archive.exe" --version
+          Start-Setup "$dir\unins000.exe"
+          Test-All (@($dir) + $links + $menu) $false
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

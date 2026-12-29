@@ -86,7 +86,12 @@ Creating works the other way round: a file is cut into pieces that all threads p
 
 ## Try it
 
-Take the portable ZIP from the [latest release](https://github.com/dyeabel/Blood.Archive/releases/latest) and unpack it anywhere. Nothing gets installed.
+From the [latest release](https://github.com/dyeabel/Blood.Archive/releases/latest), take
+
+- **`…-setup.exe`** to install it for yourself, without administrator rights, or
+- **`…-portable.zip`** to unpack it anywhere. Nothing gets installed.
+
+The programs are not signed, so Windows may warn before the first start.
 
 Or build it yourself:
 
