@@ -25,6 +25,7 @@ It is a rewrite of [RS.Archive](https://github.com/dyeabel/RS.Archive), which do
 | **Passwords** | ✓ | ✓, names too | | | ✓ | |
 
 - **The disk and the archives in one window.** Walk through folders, open an archive like a folder, and go on into the archive inside it.
+- **Programs that unpack themselves.** An `.exe` with a ZIP, 7z or RAR in it can be read without starting it: choose **Open as Archive** in its menu, or press Ctrl+Enter. It cannot be changed.
 - **Edit in place.** Open a file from an archive in your editor. When you save it, it can go back into the archive.
 - **Many at once.** Extract a pile of archives in one go, each into its own folder.
 - **Explorer.** Nine commands in the right-click menu. They are off until you turn them on in the installer or in Settings, and turning them off removes them again.
@@ -124,7 +125,7 @@ Home-made codecs deserve some distrust, so they are checked against programs tha
 
 | Check | |
 |---|---|
-| Archives by other programs, in every supported method, nine of them by WinRAR 7.30 | 52 of 52 come out unchanged |
+| Archives by other programs, in every supported method, nine of them by WinRAR 7.30, and programs that unpack themselves | 64 of 64 come out unchanged |
 | Archives made here, read by 7-Zip, Python and others | 48 of 48 |
 | Filters of 7z and XZ | 27 of 27 |
 | Images, installers and RAR samples against RS.Archive | 23 of 23 the same |

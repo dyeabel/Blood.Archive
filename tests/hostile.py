@@ -94,6 +94,14 @@ def seven_zip(folder, names, *options):
     return (folder / "s.7z").read_bytes()
 
 
+def rar3_bytes(name, data):
+    """A RAR of version 2.9 with one stored file."""
+    def header(b):
+        return struct.pack("<H", zlib.crc32(b) & 0xFFFF) + b
+    file = struct.pack("<BHHIIBIIBBHI", 0x74, 0x8000, 32 + len(name), len(data), len(data), 2, zlib.crc32(data), 0x5A000000, 29, 0x30, len(name), 0x20)
+    return b"Rar!\x1a\x07\0" + header(struct.pack("<BHH6x", 0x73, 0, 13)) + header(file + name.encode()) + data + header(struct.pack("<BHH", 0x7B, 0x4000, 7))
+
+
 @contextmanager
 def open_alone(path):
     """Holds a file as most programs do: others may read it, but not rename or delete it."""
@@ -436,6 +444,40 @@ class Case(unittest.TestCase):
             code, err = self.extract(out.getvalue(), "--overwrite")
             self.assertEqual((code, snapshot(self.dest)), (1, {"f": b"newer"}), err)
             self.assertIn("skipped h", err)
+
+    def test_what_is_right_behind_the_program_counts(self):
+        program = EXE.read_bytes()
+        inner = zip_bytes([("inner", b"in a zip")])
+        # Stored, so that one archive can be seen inside the other.
+        rar = rar3_bytes("x.zip", inner)
+        for data, want in (
+            (program + rar, {"x.zip": inner}),
+            (program + sevenz_bytes([("a", b"abc")]), {"a": b"abc"}),
+            (program + zip_bytes([("x.rar", rar)]), {"x.rar": rar}),
+            (program + zip_bytes([("a", b"abc")]), {"a": b"abc"}),
+        ):
+            shutil.rmtree(self.dest, True)
+            code, err = self.extract(data)
+            self.assertEqual((code, snapshot(self.dest)), (0, want), err)
+            # The program would be lost.
+            (self.dir / "new").write_bytes(b"new")
+            self.assertEqual(run("update", self.dir / "x.bin", self.dir / "new")[0], 1)
+            self.assertEqual((self.dir / "x.bin").read_bytes(), data)
+            (self.dir / "new").unlink()
+
+    def test_marks_in_a_program_are_no_archive(self):
+        rar, seven = rar3_bytes("a", b"abc"), sevenz_bytes([("a", b"abc")])
+        marks = b"Rar!\x1a\x07\x01\x00", b"Rar!\x1a\x07\x00", b"7z\xbc\xaf\x27\x1c", rar[:12], seven[:31]
+        for mark in marks:
+            for data in (b"MZ" + mark, b"MZ" + mark + bytes(600), b"MZ" + mark * 9 + b"\xff" * 40):
+                code, err = self.extract(data)
+                self.assertEqual(code, 1)
+                self.assertIn("this is not an archive", err)
+            shutil.rmtree(self.dest, True)
+            code, err = self.extract(b"MZ" + mark + bytes(70) + rar)
+            self.assertEqual((code, snapshot(self.dest)), (0, {"a": b"abc"}), err)
+        # Only something that starts like a program is searched.
+        self.assertEqual(self.extract(b"??" + bytes(600) + rar)[0], 1)
 
 
 if __name__ == "__main__":

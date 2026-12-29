@@ -34,9 +34,9 @@ pub fn test_archive(archive: str, o: OpenOptions) -> Report needs { Host, Watch,
         report.bytes += e.size
         shares[k - 1].push(i)
     }
-    let paths = a.disk.paths()
+    let parts = a.disk.parts.clone()
     let x = a.index
-    for why in std.tasks.par_map_dynamic(shares, 1, { s => test_share(paths, x, s) }) {
+    for why in std.tasks.par_map_dynamic(shares, 1, { s => test_share(parts, x, s) }) {
         if !why.is_empty() { fail Failed { message: why.clone() } }
     }
     let r = Reader.new()
@@ -60,9 +60,9 @@ priv fn testable(mut report: Report, e: Entry) -> bool {
     true
 }
 
-priv fn test_share(paths: Vec<str>, x: Index, ids: Vec<u64>) -> str needs { Watch, std.sys.Fs } {
+priv fn test_share(parts: Vec<Part>, x: Index, ids: Vec<u64>) -> str needs { Watch, std.sys.Fs } {
     try {
-        let d = Disk.open_all(paths)?
+        let d = Disk.again(parts)?
         defer Disk.close(move d)
         let r = Reader.new()
         for i in ids { let _ = test_one(mut r, x, d, i) catch { f => fail of_entry(x.entries[i], f) } }

@@ -91,6 +91,9 @@ pub fn is_7z(head: [u8]) -> bool {
     head.len() >= 6 && head[0] == '7' && head[1] == 'z' && head[2] == 0xbc && head[3] == 0xaf && head[4] == 0x27 && head[5] == 0x1c
 }
 
+/// Also checks the first header.
+pub fn starts_7z(b: [u8]) -> bool { b.len() >= 32 && is_7z(b) && std.hash.crc32(b[12..32]).to_u64() == u32_at(b, 8) }
+
 pub fn read_7z(d: Disk, mut z: Index) needs { Watch, std.sys.Fs } fails { Failed } {
     let c = Cursor { data: std.bytes.Bytes.new() }
     d.exact(0, 32, mut c.data)?

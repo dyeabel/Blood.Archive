@@ -97,6 +97,28 @@ with zipfile.ZipFile(samples / "in.zip") as z: in_rar = {n: z.read(n) for n in z
 for p in sorted(samples.glob("*.rar")):
     if ".part" not in p.name or ".part1." in p.name: cases.append((p.name, p, "secret" if "password" in p.name else None, in_rar))
 
+# The same behind a program. Ours is a hard one: it has the marks of all formats in its code.
+program = exe.read_bytes()
+def behind(name, archive, password, want, between=b""):
+    (work / name).write_bytes(program + between + archive.read_bytes())
+    cases.append((name, work / name, password, want))
+for n in ["best", "solid", "password-names", "recovery"]:
+    behind(f"rar-{n}.exe", samples / f"rar5-{n}.rar", "secret" if "password" in n else None, in_rar)
+behind("parts.part1.exe", samples / "rar5-parts.part1.rar", None, in_rar)
+for k in "23": shutil.copy(samples / f"rar5-parts.part{k}.rar", work / f"parts.part{k}.rar")
+cases.append(("rar-from-part-2", work / "parts.part2.rar", None, in_rar))
+# The older way to name the parts.
+behind("older.exe", samples / "rar5-parts.part1.rar", None, in_rar)
+for k, end in ("2", "r00"), ("3", "r01"): shutil.copy(samples / f"rar5-parts.part{k}.rar", work / f"older.{end}")
+cases.append(("rar-from-r01", work / "older.r01", None, in_rar))
+if Z:
+    behind("7z-config.exe", work / "7z-LZMA2.7z", None, files, ";!@Install@!UTF-8!\nTitle=\"ř\"\n;!@InstallEnd@!".encode())
+    behind("7z-names.exe", work / "7z-aes-names.7z", PW, files)
+    for module in ["7z.sfx", "7zCon.sfx"]:
+        if not (Path(Z).parent / module).exists(): continue
+        subprocess.run([Z, "a", f"-sfx{module}", "-bso0", "-bsp0", str(work / f"{module}.exe"), "in"], cwd=work, check=True)
+        cases.append((module, work / f"{module}.exe", None, files))
+
 
 def run(case):
     name, archive, password, want = case

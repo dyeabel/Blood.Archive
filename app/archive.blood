@@ -25,7 +25,7 @@ pub struct Index {
     pub wim: WimIndex
     pub rars: Vec<RarBlock>
     pub path_bytes: u64 = 0
-    /// ZIP: whether a program is in front, which unpacks it.
+    /// Whether a program is in front, which unpacks it.
     pub front: bool = false
 }
 
@@ -74,7 +74,7 @@ pub fn Archive.open_quick(path: str, opts: OpenOptions) -> Archive needs { Watch
 
 pub fn read_index(d: Disk, path: str, opts: OpenOptions) -> Index needs { Watch, Host, std.sys.Fs, std.sys.Clock } fails { Failed } {
     let format = format_of(d, path)?
-    let x = Index { format, entries: [], warnings: [], password: opts.password.clone(), blocks: [], streams: [], folders: [], rars: [], wim: WimIndex { method: 0, chunk: 0, blobs: [] } }
+    let x = Index { format, entries: [], warnings: [], password: opts.password.clone(), blocks: [], streams: [], folders: [], rars: [], wim: WimIndex { method: 0, chunk: 0, blobs: [] }, front: d.parts[0].skip > 0 }
     match format {
         .Zip => {
             x.entries = read_zip(d, opts.names)?
@@ -188,9 +188,42 @@ priv fn read_disc(d: Disk, mut x: Index) needs { Host, Watch, std.sys.Fs } fails
     }
 }
 
+/// How long the program is that a RAR or 7z archive follows, or 0. A ZIP is found by its end, and its places may count from the start of the file.
+priv fn program_len(d: Disk) -> u64 needs { Watch, std.sys.Fs } fails { Failed } {
+    let b = std.bytes.Bytes.new()
+    let n = d.read(0, 2, mut b)?
+    if n < 2 || u16_at(b.view_of(), 0) != 0x5a4d || is_disc(d) { return 0 }
+    b.clear()
+    // shortcut: the archive has to start in the first 8 MB; raise it when a longer program turns up.
+    n = d.read(0, 8_388_608, mut b)?
+    let v = b.view_of()
+    for i in 2..n {
+        let c = v[i]
+        if c != 'R' && c != '7' && c != 'P' { continue }
+        let rest = v[i..n]
+        // Programs have such marks in their code, so what follows has to fit as well.
+        if starts_7z(rest) || starts_rar(rest) { return i }
+        // A RAR that is stored in a ZIP is not the archive.
+        if starts_zip(rest) { return 0 }
+    }
+    0
+}
+
+priv fn starts_zip(b: [u8]) -> bool {
+    b.len() >= 31 && u32_at(b, 0) == 0x0403_4b50 && u16_at(b, 4) < 64 && u16_at(b, 8) < 100 && u16_at(b, 26) > 0 && u16_at(b, 26) < 4096
+}
+
+/// Opens all files of an archive, without a program in front of it.
+priv fn open_files(files: Vec<str>) -> Disk needs { Watch, std.sys.Fs } fails { Failed } {
+    let d = Disk.open_all(files)?
+    let n = program_len(d) catch { f => { Disk.close(move d); fail f } }
+    d.hide(n)
+    move d
+}
+
 /// Opens the archive with everything that belongs to it: cabinets can go on in others, and installers use some.
 pub fn open_disk(path: str) -> Disk needs { Host, Watch, std.sys.Fs } fails { Failed } {
-    let d = Disk.open(path)?
+    let d = open_files(split_parts(path)?)?
     let files: Vec<str> = try {
         match format_of(d, path)? {
             .Cab => cab_files(d, path)?,
@@ -201,7 +234,7 @@ pub fn open_disk(path: str) -> Disk needs { Host, Watch, std.sys.Fs } fails { Fa
     } catch { f => { Disk.close(move d); fail f } }
     if files.len() < 2 { return move d }
     Disk.close(move d)
-    Disk.open_all(files)?
+    open_files(files)?
 }
 
 priv fn holds_tar(d: Disk, single: Format) -> bool needs { Watch, std.sys.Fs } {

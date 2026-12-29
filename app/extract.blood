@@ -106,9 +106,9 @@ priv fn extract_all(mut job: Job, d: Disk, x: Index) needs { Host, Watch, std.sy
         for s in 0..shares.len() { shares[s].entries = shares[s].entries.filter({ p => is_last(last, p.1, p.0) }) }
         chained = chained.filter({ p => is_last(last, p.1, p.0) })
     }
-    let paths = d.paths()
+    let parts = d.parts.clone()
     let zone = job.zone.clone()
-    for why in std.tasks.par_map_dynamic(shares, 1, { s => extract_share(paths, x, s, zone) }) {
+    for why in std.tasks.par_map_dynamic(shares, 1, { s => extract_share(parts, x, s, zone) }) {
         if !why.is_empty() { fail Failed { message: why.clone() } }
     }
     // Cabinets do not always list their files in the order of the data.
@@ -137,12 +137,12 @@ pub fn by_place(places: Vec<(u64, u64)>) -> Vec<u64> {
 }
 
 /// Returns what went wrong, or nothing. Every thread reads the archive through its own small buffers.
-priv fn extract_share(paths: Vec<str>, x: Index, s: Share, zone: Vec<u8>) -> str needs { Host, Watch, std.sys.Fs } {
-    try { write_share(paths, x, s, zone)?; "" } catch { Failed { message } => message }
+priv fn extract_share(parts: Vec<Part>, x: Index, s: Share, zone: Vec<u8>) -> str needs { Host, Watch, std.sys.Fs } {
+    try { write_share(parts, x, s, zone)?; "" } catch { Failed { message } => message }
 }
 
-priv fn write_share(paths: Vec<str>, x: Index, s: Share, zone: Vec<u8>) needs { Host, Watch, std.sys.Fs } fails { Failed } {
-    let d = Disk.open_all(paths)?
+priv fn write_share(parts: Vec<Part>, x: Index, s: Share, zone: Vec<u8>) needs { Host, Watch, std.sys.Fs } fails { Failed } {
+    let d = Disk.again(parts)?
     defer Disk.close(move d)
     let r = Reader.new()
     for (i, path) in s.entries {

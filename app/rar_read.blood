@@ -44,6 +44,20 @@ pub fn rar_version(b: [u8]) -> u64 {
     if b[6] == 0 { 3 } else if b[6] == 1 && b[7] == 0 { 5 } else { 0 }
 }
 
+/// Also checks the first header, which is that of the archive or of its encryption.
+pub fn starts_rar(b: [u8]) -> bool {
+    let version = rar_version(b)
+    if b.len() < 20 || version == 0 { return false }
+    if version == 3 {
+        let len = u16_at(b, 12)
+        return b[9] == 0x73 && len >= 13 && 7 + len <= b.len() && std.hash.crc32(b[9..7 + len]).to_u64() & 0xffff == u16_at(b, 7)
+    }
+    let at: u64 = 12
+    let len = rar_number(b, mut at) catch { _ => return false }
+    if at >= b.len() || len > b.len() - at || (b[at] != 1 && b[at] != 4) { return false }
+    std.hash.crc32(b[12..at + len]).to_u64() == u32_at(b, 8)
+}
+
 /// A number with seven bits in each byte.
 priv fn rar_number(b: [u8], mut at: u64) -> u64 fails { Failed } {
     let v: u64 = 0
@@ -449,8 +463,14 @@ priv fn rar3_name(raw: [u8], wide: bool, how: Names) -> str needs { Host } {
 pub fn rar_files(d: Disk, path: str) -> Vec<str> needs { Watch, std.sys.Fs } fails { Failed } {
     if !rar_is_volume(d)? { return [path.clone()] }
     let first = path.clone()
-    while rar_step(first, false) is .Some(p) && kind_at(p)? is .Some(.File) { first = p }
+    while rar_step(first, false) is .Some(p) {
+        // The first volume can be a program.
+        if !(kind_at(p)? is .Some(.File)) { p = "${p[0..p.len() - 4]}.exe" }
+        if !(kind_at(p)? is .Some(.File)) { break }
+        first = p
+    }
     let out: Vec<str> = [first.clone()]
+    if std.text.ascii_lower_str(first).ends_with(".exe") { first = "${first[0..first.len() - 4]}.rar" }
     while rar_step(first, true) is .Some(p) && kind_at(p)? is .Some(.File) && out.len() < 100_000 {
         out.push(p.clone())
         first = p

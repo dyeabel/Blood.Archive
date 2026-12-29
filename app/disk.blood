@@ -1,7 +1,13 @@
 /// The file of an archive, or all the parts it was split into, as one row of bytes.
 namespace arc
 
-pub struct Part { pub path: str, pub at: u64, pub len: u64 }
+pub struct Part {
+    pub path: str
+    pub at: u64
+    pub len: u64
+    /// How much of the file in front does not count.
+    pub skip: u64 = 0
+}
 
 pub linear struct Disk {
     fd: Option<std.os.Fd>
@@ -20,8 +26,20 @@ pub fn Disk.open_all(paths: Vec<str>) -> Disk needs { Watch, std.sys.Fs } fails 
         parts.push(Part { path: p.clone(), at, len })
         at += len
     }
-    let fd = std.sys.Fs.open(paths[0], std.sys.OpenHow.Read) catch { e => fail io_failed(e) }
-    Disk { fd: .Some(move fd), parts }
+    Disk.again(parts)?
+}
+
+/// Opens the files of another disk once more, for a thread of its own.
+pub fn Disk.again(parts: Vec<Part>) -> Disk needs { Watch, std.sys.Fs } fails { Failed } {
+    let fd = std.sys.Fs.open(parts[0].path, std.sys.OpenHow.Read) catch { e => fail io_failed(e) }
+    Disk { fd: .Some(move fd), parts: parts.clone() }
+}
+
+/// From now on the archive starts behind the first `n` bytes.
+pub fn Disk.hide(mut d: Disk, n: u64) {
+    d.parts[0].skip = n
+    d.parts[0].len -= n
+    for k in 1..d.parts.len() { d.parts[k].at -= n }
 }
 
 pub fn Disk.close(move d: Disk) needs { Watch, std.sys.Fs } {
@@ -35,8 +53,6 @@ pub fn Disk.close(move d: Disk) needs { Watch, std.sys.Fs } {
 /// Stands in where there is no archive to read.
 pub fn Disk.none() -> Disk { Disk { fd: .None, parts: [Part { path: "", at: 0, len: 0 }] } }
 
-pub fn Disk.paths(d: Disk) -> Vec<str> { d.parts.map({ p => p.path.clone() }) }
-
 pub fn Disk.size(d: Disk) -> u64 {
     let last = d.parts[d.parts.len() - 1]
     last.at + last.len
@@ -47,12 +63,12 @@ pub fn Disk.read(d: Disk, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 n
     step(0)?
     let done: u64 = 0
     let .Some(fd) = d.fd else { return 0 }
-    if d.parts.len() == 1 { return read_some(fd, at, len, mut into)? }
+    if d.parts.len() == 1 { return if at < d.parts[0].len { read_some(fd, d.parts[0].skip + at, len, mut into)? } else { 0 } }
     for k in 0..d.parts.len() {
         let p = d.parts[k]
         if done == len || at + done < p.at || at + done >= p.at + p.len { continue }
-        let from = at + done - p.at
-        let n = std.num.min(len - done, p.len - from)
+        let from = p.skip + at + done - p.at
+        let n = std.num.min(len - done, p.at + p.len - at - done)
         if k == 0 {
             done += read_some(fd, from, n, mut into)?
         } else {
