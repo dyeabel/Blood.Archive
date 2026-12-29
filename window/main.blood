@@ -33,7 +33,11 @@ priv fn start(all: Vec<str>) -> u8 needs { Desk, ui.WindowHost, Win, Com, arc.Ho
     match first {
         "--apply-update" => { apply_update(); return 0 },
         "--register" => return if set_menu(true) && set_types(true) { 0 } else { 1 },
-        "--unregister" => return if set_menu(false) && set_types(false) { 0 } else { 1 },
+        "--unregister" => {
+            let ok = remove_own("Software", Desk.own_path())
+            Desk.types_changed()
+            return if ok { 0 } else { 1 }
+        },
         x if x == SERVER => {
             let name = if args.len() > 1 { args[1].clone() } else { "" }
             let paths = receive(name)

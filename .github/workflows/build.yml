@@ -109,10 +109,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          function Start-Setup($file, $setupArgs) {
+          function Start-Program($file, $arguments) {
             # It waits for the copy of the uninstaller in the temp folder too.
-            $p = Start-Process $file "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $setupArgs" -PassThru -Wait
-            if ($p.ExitCode) { throw "$file failed: $($p.ExitCode)" }
+            (Start-Process $file $arguments -PassThru -Wait).ExitCode
+          }
+          function Start-Setup($file, $setupArgs) {
+            $code = Start-Program $file "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART $setupArgs"
+            if ($code) { throw "$file failed: $code" }
           }
           $dir = "$env:LOCALAPPDATA\Programs\Blood.Archive"
           $exe = "$dir\blood-archive-desktop.exe"
@@ -134,6 +137,19 @@ jobs:
           $command = (Get-ItemProperty "$classes\BloodArchive.File\shell\open\command").'(default)'
           if ($command -ne "`"$exe`" `"%1`"") { throw "Wrong command: $command" }
           & "$dir\blood-archive.exe" --version
+          # What the user turned off or deleted does not come back with an update.
+          if (Start-Program $exe '--unregister') { throw 'The menu was not removed' }
+          Remove-Item $links[0]
+          Start-Setup $setup
+          Test-All ($menu + $links[0]) $false
+          Test-All $links[1] $true
+          # A running program stays whole. An open file stands for it, as the runner may not show a window.
+          Start-Setup $setup '/TASKS="desktop,explorer"'
+          $held = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+          $code = Start-Program "$dir\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+          $held.Close()
+          if (-not $code) { throw 'It was uninstalled while it was running' }
+          Test-All (@($exe, "$dir\blood-archive.exe") + $links + $menu) $true
           Start-Setup "$dir\unins000.exe"
           Test-All (@($dir) + $links + $menu) $false
 

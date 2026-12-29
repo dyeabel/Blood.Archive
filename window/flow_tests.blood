@@ -253,6 +253,25 @@ test "what is registered with Windows goes away again" {
     } }
 }
 
+test "a copy that goes away takes only its own commands with it" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows } {
+        let base = "Software\\Blood.Archive-test-own-${Desk.process()}"
+        let menu = "$base\\Classes\\AllFilesystemObjects\\shell\\Blood.Archive"
+        let types = "$base\\Blood.Archive\\Capabilities"
+        assert add_menu(base, "C:\\portable\\w.exe") && add_types(base, "C:\\installed\\w.exe")
+        assert remove_own(base, "C:\\other\\w.exe")
+        assert Desk.read_key(menu, "MUIVerb") is .Some(_) && Desk.read_key(types, "ApplicationName") is .Some(_)
+        // Windows does not tell large letters from small ones in a path.
+        assert remove_own(base, "c:\\Installed\\W.exe")
+        assert Desk.read_key(menu, "MUIVerb") is .Some(_) && Desk.read_key(types, "ApplicationName") is .None
+        assert remove_own(base, "C:\\portable\\w.exe")
+        assert Desk.read_key(menu, "MUIVerb") is .None
+        // Nothing is there any more, which is no failure.
+        assert remove_own(base, "C:\\portable\\w.exe")
+        assert Desk.remove_key(base)
+    } }
+}
+
 test "the server for Explorer hands over the selection" {
     provide { std.Unsafe } { provide { Win, Com } {
         assert Win.com_start(0, 2) >= 0

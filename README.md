@@ -27,7 +27,7 @@ It is a rewrite of [RS.Archive](https://github.com/dyeabel/RS.Archive), which do
 - **The disk and the archives in one window.** Walk through folders, open an archive like a folder, and go on into the archive inside it.
 - **Edit in place.** Open a file from an archive in your editor. When you save it, it can go back into the archive.
 - **Many at once.** Extract a pile of archives in one go, each into its own folder.
-- **Explorer.** Nine commands in the right-click menu. They are off until you turn them on in Settings, and turning them off removes them again.
+- **Explorer.** Nine commands in the right-click menu. They are off until you turn them on in the installer or in Settings, and turning them off removes them again.
 - **Leaves no mess.** Files are written under a temporary name first. A damaged archive or a cancelled job leaves no half files behind.
 - **Careful with strangers.** Names that lead out of the folder are refused, links are not followed, and an archive that unpacks to far too much is stopped.
 

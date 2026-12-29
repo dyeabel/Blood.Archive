@@ -116,16 +116,32 @@ pub fn set_types(on: bool) -> bool needs { Desk } {
     ok
 }
 
+/// For a copy that goes away: what leads to another copy stays.
+pub fn remove_own(base: str, exe: str) -> bool needs { Desk } {
+    let own = std.text.ascii_lower_str(exe)
+    let ok = std.text.ascii_lower_str(program_of("$base\\${menu_command()}")) != own || remove_menu(base)
+    (std.text.ascii_lower_str(program_of("$base\\${types_command()}")) != own || remove_types(base)) && ok
+}
+
 /// A portable program may have been moved: then its commands lead to where it is now. Those of another copy that is still there stay.
 pub fn repair() needs { Desk, std.sys.Fs } {
-    if program_lost("Software\\Classes\\CLSID\\{${class_of(0)}}\\LocalServer32") { let _ = set_menu(true) }
-    if program_lost("Software\\Classes\\$KIND\\shell\\open\\command") { let _ = set_types(true) }
+    if program_lost("Software\\${menu_command()}") { let _ = set_menu(true) }
+    if program_lost("Software\\${types_command()}") { let _ = set_types(true) }
+}
+
+priv fn menu_command() -> str { "Classes\\CLSID\\{${class_of(0)}}\\LocalServer32" }
+priv fn types_command() -> str { "Classes\\$KIND\\shell\\open\\command" }
+
+/// The program that a command starts; empty when there is none.
+priv fn program_of(key: str) -> str needs { Desk } {
+    let .Some(command) = Desk.read_key(key, "") else { return "" }
+    let parts = command.split("\"")
+    if parts.len() > 2 { parts[1].clone() } else { "" }
 }
 
 priv fn program_lost(key: str) -> bool needs { Desk, std.sys.Fs } {
-    let .Some(command) = Desk.read_key(key, "") else { return false }
-    let parts = command.split("\"")
-    parts.len() > 2 && (try std.sys.Fs.exists(parts[1])) is .Ok(false)
+    let program = program_of(key)
+    !program.is_empty() && (try std.sys.Fs.exists(program)) is .Ok(false)
 }
 
 // ---- The server ----

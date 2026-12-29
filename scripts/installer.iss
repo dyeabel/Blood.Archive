@@ -10,6 +10,8 @@ VersionInfoVersion={#Version}
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\Blood.Archive
 DisableProgramGroupPage=yes
+; What the user turned off or deleted since then stays so.
+UsePreviousTasks=no
 ArchitecturesAllowed=x64compatible
 MinVersion=10.0
 WizardStyle=modern
@@ -19,7 +21,7 @@ OutputDir=..\out
 OutputBaseFilename=Blood.Archive-v{#Version}-windows-x64-setup
 
 [Tasks]
-Name: desktop; Description: "Create a desktop shortcut"
+Name: desktop; Description: "Create a desktop shortcut"; Flags: checkedonce
 Name: explorer; Description: "Add Blood.Archive to the right-click menu of Explorer and to Open with"; Flags: unchecked
 
 [Files]
@@ -38,3 +40,23 @@ Filename: "{app}\blood-archive-desktop.exe"; Description: "Start Blood.Archive";
 
 [UninstallRun]
 Filename: "{app}\blood-archive-desktop.exe"; Parameters: "--unregister"; RunOnceId: "unregister"
+
+[Code]
+{ Windows does not let a running program be changed or deleted. }
+function IsRunning(Exe: String): Boolean;
+begin
+  Result := False;
+  if not FileExists(Exe) then Exit;
+  try
+    TFileStream.Create(Exe, fmOpenReadWrite or fmShareExclusive).Free;
+  except
+    Result := True;
+  end;
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := True;
+  while Result and (IsRunning(ExpandConstant('{app}\blood-archive-desktop.exe')) or IsRunning(ExpandConstant('{app}\blood-archive.exe'))) do
+    Result := SuppressibleMsgBox('Blood.Archive is running. Close it and try again.', mbError, MB_RETRYCANCEL, IDCANCEL) = IDRETRY;
+end;
