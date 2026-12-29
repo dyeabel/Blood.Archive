@@ -73,6 +73,9 @@ jobs:
       - name: Read archives of other programs
         run: python -I tests/formats.py
 
+      - name: Hostile and damaged archives
+        run: python -I tests/hostile.py
+
       - name: Package
         shell: pwsh
         run: |

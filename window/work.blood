@@ -75,7 +75,7 @@ fn read_listing(archive: str, o: arc.OpenOptions) -> Listing needs { arc.Host, a
             crc: e.crc, method: if e.folder { "" } else if e.link || e.hard { "Link to ${e.target}" } else { method_name(e.method) }, locked: !(e.lock is .None), problem: e.problem.clone(),
         })
     }
-    Listing { archive: archive.clone(), format: a.index.format.label(), can_change: a.index.format.can_change() && arc.part_of(archive) is .None, things, warnings: a.index.warnings.clone(), weight: a.disk.size() }
+    Listing { archive: archive.clone(), format: a.index.format.label(), can_change: a.index.can_change() && arc.part_of(archive) is .None, things, warnings: a.index.warnings.clone(), weight: a.disk.size() }
 }
 
 /// `path`, or `path (2)` and so on when there is something already.
@@ -213,7 +213,7 @@ fn run_order(order: Order, temp: str, rar: str, answers: std.sync.Channel<Answer
         },
         .Sums { paths } => {
             let report = arc.Report {}
-            let items = arc.gather(paths, .None, mut report)?
+            let items = arc.gather(paths, [], mut report)?
             let rows: Vec<SumRow> = []
             for i in items {
                 if i.folder { continue }

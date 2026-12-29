@@ -41,6 +41,7 @@ pub fn edit(archive: str, e: Edit, open: OpenOptions, o: PackOptions) -> Report 
     let a = Archive.open(archive, open)?
     defer Archive.close(move a)
     if !a.index.format.can_change() { fail Failed { message: "this kind of archive cannot be changed" } }
+    if !a.index.can_change() { fail Failed { message: "a program that unpacks itself cannot be changed" } }
     if a.disk.parts.len() > 1 { fail Failed { message: "an archive split into parts cannot be changed" } }
     let report = Report {}
     let x = a.index
@@ -148,7 +149,8 @@ priv fn plan(archive: str, e: Edit, x: Index, mut report: Report) -> Plan needs 
             for i in 0..x.entries.len() {
                 let path = plain_name(x.entries[i].name)
                 if !within(one, path) { continue }
-                p.names[i] = .Some("$new${path[old.len()..path.len()]}")
+                let rest = under(path, old)
+                p.names[i] = .Some(if rest.is_empty() { new.clone() } else { "$new/$rest" })
                 p.count += 1
             }
             if p.count == 0 { fail Failed { message: "${printable(from)} is not in the archive" } }
@@ -173,13 +175,24 @@ priv fn plan(archive: str, e: Edit, x: Index, mut report: Report) -> Plan needs 
                 found = true
             }
             if !found { fail Failed { message: "${printable(name)} is not in the archive" } }
-            let items = gather([input.clone()], own_id(archive)?, mut report)?
+            let items = gather([input.clone()], own_ids(archive)?, mut report)?
             if items.len() != 1 || items[0].folder { fail conflict(name) }
             p.added.push(Item { path: items[0].path.clone(), name: path, folder: false, size: items[0].size, modified: items[0].modified, attributes })
             p.count = 1
         },
     }
     p
+}
+
+/// What is left of `path` below `top`. Their letters can differ in size, and then also in length, so the names are counted.
+priv fn under(path: str, top: str) -> str {
+    let names = top.split("/").len()
+    for k in 0..path.len() {
+        if path.byte(k) != '/' { continue }
+        names -= 1
+        if names == 0 { return path[k + 1..path.len()].clone() }
+    }
+    ""
 }
 
 /// Whether the path or a folder above it is in `set`, which has small letters.
@@ -191,6 +204,10 @@ priv fn within(set: Set<str>, path: str) -> bool {
 
 pub fn own_id(archive: str) -> Option<std.sys.FileId> needs { Watch, std.sys.Fs } fails { Failed } {
     (std.sys.Fs.lstat(archive) catch { e => fail io_failed(e) }).file_id()
+}
+
+priv fn own_ids(archive: str) -> Vec<std.sys.FileId> needs { Watch, std.sys.Fs } fails { Failed } {
+    match own_id(archive)? { .Some(id) => [id], .None => [] }
 }
 
 priv fn Plan.add(mut p: Plan, archive: str, x: Index, there: Map<str, bool>, inputs: Vec<str>, folder: str, mode: AddMode, mut report: Report) needs { Watch, std.sys.Fs } fails { Failed } {
@@ -207,7 +224,7 @@ priv fn Plan.add(mut p: Plan, archive: str, x: Index, there: Map<str, bool>, inp
             tops.push((std.text.lower(if folder.is_empty() { name } else { "$folder/$name" }), full))
         }
     }
-    for item in gather(inputs, own_id(archive)?, mut report)? {
+    for item in gather(inputs, own_ids(archive)?, mut report)? {
         let name = if folder.is_empty() { item.name.clone() } else { "$folder/${item.name}" }
         let low = std.text.lower(name)
         for up in above(low) {
@@ -247,7 +264,7 @@ priv fn Plan.add(mut p: Plan, archive: str, x: Index, there: Map<str, bool>, inp
         for (top, full) in tops {
             if low.len() <= top.len() || !low.starts_with(top) || low.byte(top.len()) != '/' { continue }
             seen = true
-            let now = std.path.join_in(std.path.host_flavor(), full, path[top.len() + 1..path.len()].clone())
+            let now = std.path.join_in(std.path.host_flavor(), full, under(path, top))
             if !((try kind_at(now)) is .Ok(.None)) { gone = false }
         }
         if seen && gone {
@@ -267,29 +284,52 @@ priv fn changed(old: Entry, new: Item, both_ways: bool) -> bool {
     old.size != new.size || newer > 2 || (both_ways && newer < -2)
 }
 
-/// Reads the new archive and compares its content with what was planned.
+/// Reads the new archive and compares its content with what was planned. What was packed now is unpacked again; the rest
+/// was copied as it was.
 priv fn verify_change(temps: Vec<str>, x: Index, p: Plan, open: OpenOptions) needs { Host, Watch, std.sys.Fs, std.sys.Clock } fails { Failed } {
     let bad = Failed { message: "the changed archive did not pass the check; the original was kept" }
+    // A name can be there more than once: `tar -r` adds a new version behind the old one.
     let want: Map<str, u64> = Map.new()
     let count: u64 = 0
+    let packed: Set<str> = Set.new<str>()
+    // Taking something out of a block of a 7z packs the rest of it again.
+    let cut: Set<u64> = Set.new<u64>()
+    for i in 0..x.entries.len() { if x.entries[i].stream != NONE && p.names[i] is .Some(n) && n.is_empty() { let _ = cut.insert(x.entries[i].stream) } }
     for i in 0..x.entries.len() {
         let e = x.entries[i]
         let name = match p.names[i] { .Some(n) => n.clone(), .None => plain_name(e.name) }
         if name.is_empty() { continue }
         count += 1
-        let _ = want.insert(name, if e.folder { NONE } else { e.size })
+        if x.format is .SevenZip && cut.contains(e.stream) { let _ = packed.insert(name.clone()) }
+        expect(mut want, name, if e.folder { NONE } else { e.size })
     }
     for i in p.added {
         count += 1
-        let _ = want.insert(i.name.clone(), if i.folder { NONE } else { i.size })
+        let _ = packed.insert(i.name.clone())
+        expect(mut want, i.name, if i.folder { NONE } else { i.size })
     }
     let a = Archive.open(temps[0], open)?
     defer Archive.close(move a)
     if a.index.entries.len() != count { fail bad }
-    for e in a.index.entries {
-        let size = if e.folder { NONE } else { e.size }
-        if !(match try want.get(plain_name(e.name)) { .Ok(v) => v == size, .Err(_) => false }) { fail bad }
+    let r = Reader.new()
+    for i in 0..a.index.entries.len() {
+        let e = a.index.entries[i]
+        let name = plain_name(e.name)
+        let key = "${if e.folder { NONE } else { e.size }} $name"
+        let left: u64 = match try want.get(key) { .Ok(n) => n, .Err(_) => 0 }
+        if left == 0 { fail bad }
+        let _ = want.insert(key, left - 1)
+        // The entries of a compressed TAR were found by unpacking all of it.
+        if e.folder || a.index.format.is_packed_tar() || !packed.contains(name) { continue }
+        let _ = test_one(mut r, a.index, a.disk, i) catch { f => if f.message == "cancelled" { fail f } else { fail bad } }
     }
+}
+
+/// Counts one more entry with this name and size.
+priv fn expect(mut want: Map<str, u64>, name: str, size: u64) {
+    let key = "$size $name"
+    let n: u64 = match try want.get(key) { .Ok(v) => v, .Err(_) => 0 }
+    let _ = want.insert(key, n + 1)
 }
 
 // The formats.

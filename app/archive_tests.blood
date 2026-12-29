@@ -44,3 +44,75 @@ test "the size limit follows the size of the archive" {
     assert default_limit(10) == 4_294_967_296
     assert default_limit(10_000_000) == 10_000_000_000
 }
+
+test "an archive in parts is replaced only on request, and then as a whole" {
+    provide { Watch.Nobody, Kernel, Host.Windows, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/in")?
+        std.sys.write_text("/in/a.txt", "hello")?
+        std.sys.write_text("/b.txt", "b")?
+        let small = CreateOptions { part_size: .Some(100) }
+        assert create("/in/x.zip", ["/in"], small)?.files == 1
+        assert kind_at("/in/x.zip.003")? is .Some(_)
+        let first = std.sys.Fs.stat("/in/x.zip.001")?.len
+        // Not even when the first part is missing.
+        assert (try create("/in/x.zip", ["/b.txt"], small)) is .Err(f) && f.message.ends_with("exists already")
+        std.sys.Fs.rename("/in/x.zip.001", "/in/kept")?
+        assert (try create("/in/x.zip", ["/b.txt"], small)) is .Err(f) && f.message.ends_with("exists already")
+        std.sys.Fs.rename("/in/kept", "/in/x.zip.001")?
+        assert std.sys.Fs.stat("/in/x.zip.001")?.len == first
+        // The old parts do not get into the new archive.
+        let again = CreateOptions { part_size: .Some(100), overwrite: true }
+        assert create("/in/x.zip", ["/in"], again)?.files == 1
+        assert test_archive("/in/x.zip.001", OpenOptions {})?.files == 1
+        // One that fits into a single file leaves no old parts, one in parts leaves no old single file.
+        assert create("/in/x.zip", ["/b.txt"], CreateOptions { part_size: .Some(100_000), overwrite: true })?.files == 1
+        assert kind_at("/in/x.zip")? is .Some(_) && kind_at("/in/x.zip.001")? is .None && kind_at("/in/x.zip.003")? is .None
+        assert create("/in/x.zip", ["/b.txt"], again)?.files == 1
+        assert kind_at("/in/x.zip")? is .None && kind_at("/in/x.zip.001")? is .Some(_)
+    }
+}
+
+test "names whose small letters have another length" {
+    provide { Watch.Nobody, Kernel, Host.Windows, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.PoolTasks } {
+        for name in ["İstanbul", "STRAẞE"] {
+            std.sys.Fs.make_dir_all("/$name/sub")?
+            std.sys.write_text("/$name/one.txt", "1")?
+            std.sys.write_text("/$name/sub/two.txt", "2")?
+            assert create("/x.zip", ["/$name"], CreateOptions { overwrite: true })?.files == 2
+            std.sys.write_text("/$name/three.txt", "3")?
+            std.sys.Fs.remove("/$name/one.txt")?
+            let sync: Edit = .Add { inputs: ["/$name"], folder: "", mode: .Sync }
+            let _ = edit("/x.zip", sync, OpenOptions {}, PackOptions {})?
+            let r = extract("/x.zip", ExtractOptions { dest: "/out" })?
+            assert r.files == 2
+            assert std.sys.Fs.read_text("/out/$name/sub/two.txt")? == "2" && std.sys.Fs.read_text("/out/$name/three.txt")? == "3"
+        }
+        // `ß` is the small letter, and shorter.
+        let _ = edit("/x.zip", .Rename { from: "straße", to: "new" }, OpenOptions {}, PackOptions {})?
+        assert extract("/x.zip", ExtractOptions { dest: "/moved" })?.files == 2
+        assert std.sys.Fs.read_text("/moved/new/sub/two.txt")? == "2" && std.sys.Fs.read_text("/moved/new/three.txt")? == "3"
+    }
+}
+
+test "damaged new data does not replace an archive" {
+    provide { Watch.Nobody, Kernel, Host.Windows, std.sys.MemFs, std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Random.Live, std.tasks.PoolTasks } {
+        std.sys.write_text("/a.txt", "hello")?
+        std.sys.write_text("/b.txt", "world")?
+        let stored = PackOptions { level: .Store }
+        let _ = create("/old.zip", ["/a.txt"], CreateOptions { pack: stored.clone() })?
+        let _ = create("/new.zip", ["/a.txt", "/b.txt"], CreateOptions { pack: stored })?
+        let a = Archive.open("/old.zip", OpenOptions {})?
+        defer Archive.close(move a)
+        let p = Plan { names: [.None], added: [Item { path: "/b.txt", name: "b.txt", folder: false, size: 5, modified: a.index.entries[0].modified ?? std.time.Timestamp { ns: 0 } }] }
+        verify_change(["/new.zip"], a.index, p, OpenOptions {})?
+        let d = Disk.open("/new.zip")?
+        defer Disk.close(move d)
+        let b = std.bytes.Bytes.new()
+        d.exact(0, d.size(), mut b)?
+        let bad = std.bytes.Bytes.new()
+        let v = b.view_of()
+        for i in 0..v.len() { bad.push_byte(if v[i] == 'w' && v[i + 1] == 'o' { 'W' } else { v[i] }) }
+        std.sys.Fs.write_atomic("/bad.zip", bad)?
+        assert (try verify_change(["/bad.zip"], a.index, p, OpenOptions {})) is .Err(_)
+    }
+}

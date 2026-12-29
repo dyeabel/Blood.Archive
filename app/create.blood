@@ -19,11 +19,12 @@ pub fn create(archive: str, inputs: Vec<str>, opts: CreateOptions) -> Report nee
     let kind: Format = opts.format ?? format_by_name(archive) ?? fail Failed { message: "the name of the archive does not tell its format" }
     if opts.pack.password is .Some(_) && !(kind is .Zip | .SevenZip) { fail Failed { message: "only .zip and .7z archives can have a password" } }
     // The older archive must not get into the new one.
-    let own: Option<std.sys.FileId> = match kind_at(archive)? {
-        .None => .None,
-        .Some(.File) if opts.overwrite => (std.sys.Fs.lstat(archive) catch { e => fail io_failed(e) }).file_id(),
-        .Some(.File) => fail Failed { message: "${printable(archive)} exists already" },
-        .Some(_) => fail Failed { message: "${printable(archive)} is not a file" },
+    let old = old_files(archive, opts.part_size is .Some(_))?
+    let own: Vec<std.sys.FileId> = []
+    for f in old {
+        if !(kind_at(f)? is .Some(.File)) { fail Failed { message: "${printable(f)} is not a file" } }
+        if !opts.overwrite { fail Failed { message: "${printable(f)} exists already" } }
+        if own_id(f)? is .Some(id) { own.push(id) }
     }
     let report = Report {}
     let items = gather(inputs, own, mut report)?
@@ -45,12 +46,34 @@ pub fn create(archive: str, inputs: Vec<str>, opts: CreateOptions) -> Report nee
         NewFile.abort(move out)
         fail Failed { message: e.message.clone() }
     }
+    let count = out.temps().len()
     NewFile.commit(move out)?
+    // Parts of an older and longer archive would be taken for parts of this one.
+    let new: Set<str> = Set.new<str>()
+    if count == 1 { let _ = new.insert(std.text.lower(archive)) } else { for k in 0..count { let _ = new.insert(std.text.lower(part_name(archive, k + 1))) } }
+    for f in old { if !new.contains(std.text.lower(f)) { std.sys.Fs.remove(f) catch { e => fail io_failed(e) } } }
     report
 }
 
+/// The files that a new archive takes the place of; one in parts also of all parts with its name, even when some are missing.
+priv fn old_files(archive: str, in_parts: bool) -> Vec<str> needs { Watch, std.sys.Fs } fails { Failed } {
+    let out: Vec<str> = if kind_at(archive)? is .None { [] } else { [archive.clone()] }
+    if !in_parts { return out }
+    let folder = beside(archive, "")
+    let start = "${std.text.lower(archive[if folder == "." { 0 } else { folder.len() }..archive.len()])}."
+    let found = std.sys.Fs.list_lossless(folder) catch { e => fail io_failed(e) }
+    for e in found.entries {
+        let low = std.text.lower(e.name)
+        if !low.starts_with(start) || low.len() < start.len() + 3 { continue }
+        let digits = true
+        for i in start.len()..low.len() { if low.byte(i) < '0' || low.byte(i) > '9' { digits = false } }
+        if digits { out.push(beside(archive, e.name)) }
+    }
+    out
+}
+
 /// Everything to pack, each folder before its content.
-pub fn gather(inputs: Vec<str>, own: Option<std.sys.FileId>, mut report: Report) -> Vec<Item> needs { Watch, std.sys.Fs } fails { Failed } {
+pub fn gather(inputs: Vec<str>, own: Vec<std.sys.FileId>, mut report: Report) -> Vec<Item> needs { Watch, std.sys.Fs } fails { Failed } {
     let items: Vec<Item> = []
     let names: Set<str> = Set.new<str>()
     let open: Vec<(str, str)> = []
@@ -60,7 +83,7 @@ pub fn gather(inputs: Vec<str>, own: Option<std.sys.FileId>, mut report: Report)
         open.push((full, name))
         while (try open.pop()) is .Ok((path, name)) {
             let st = std.sys.Fs.lstat(path) catch { e => fail io_failed(e) }
-            if own is .Some(id) && st.file_id() == .Some(id) { continue }
+            if st.file_id() is .Some(id) && own.contains(id) { continue }
             if !(st.kind is .File | .Dir) {
                 report.skip(path, "links and special files are not packed")
                 continue

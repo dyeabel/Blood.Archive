@@ -191,6 +191,40 @@ test "an archive in an archive, and saving a changed file" {
     } }
 }
 
+test "closing asks while another program may have a file from the archive" {
+    let o = Opened { archive: "a.zip", password: "", names: .Auto, entry: "a.txt", file: "a.txt", can_change: true, saved: (1, 1), seen: (1, 1), launched: true }
+    let s = State {}
+    s.opened.push(o.clone())
+    s.update(.Shut)
+    assert s.dialog is .Leaving && s.wishes.is_empty()
+    s.update(.Accept)
+    assert s.wishes.any({ w => w is .Quit })
+    // What cannot go back into the archive has nothing to lose.
+    let t = State {}
+    t.opened.push(o.clone())
+    t.opened[0].can_change = false
+    t.update(.Shut)
+    assert t.dialog is .None && t.wishes.any({ w => w is .Quit })
+}
+
+test "an archive in parts is replaced only after a question" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows } {
+        let dir = fresh("parts")
+        let temp = joined(dir, "temp")
+        put(joined(dir, "out.zip.001"), "old")
+        let s = State {}
+        s.plan.part = 1
+        s.inputs = [joined(dir, "in")]
+        s.chose(.Output, [joined(dir, "out.zip")])
+        let _ = settle(mut s, temp)
+        assert s.dialog is .Exists { .. } && text_of(joined(dir, "out.zip.001")) == "old"
+        s.update(.Accept)
+        let _ = settle(mut s, temp)
+        assert s.dialog is .None && !s.bad && s.inside() && text_of(joined(dir, "out.zip.001")) == "?"
+        let _ = try std.sys.Fs.remove_tree(dir)
+    } }
+}
+
 test "several archives, one of them damaged" {
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, Win, Com, Desk.Windows, arc.Kernel, arc.Host.Windows } {
         let dir = fresh("several")

@@ -1,6 +1,7 @@
 """Runs the built blood-archive.exe on hostile, damaged and foreign archives.
 
 python -I tests/hostile.py [blood-archive.exe] [rsarchive.exe]
+RS.Archive is compared with only when it is there.
 """
 import io, os, random, shutil, stat, struct, subprocess, sys, tarfile, tempfile, unittest, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -278,10 +279,10 @@ class Case(unittest.TestCase):
             archive = self.dir / f"ours.{ext}"
             code, _, err = run("create", archive, src)
             self.assertEqual(code, 0, err)
-            for tool, args in ((SEVEN, ["x", archive, f"-o{self.dir / ('7' + ext)}", "-y"]), (RS, ["extract", archive, "-o", self.dir / ("r" + ext)])):
+            for tool, args in ((SEVEN, ["x", archive, f"-o{self.dir / ('7' + ext)}", "-y"]), (RS, ["extract", archive, "-o", self.dir / ("r" + ext)]))[: 1 + RS.exists()]:
                 r = subprocess.run([str(tool), *map(str, args)], capture_output=True)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            for out in ("7" + ext, "r" + ext):
+            for out in ("7" + ext, "r" + ext)[: 1 + RS.exists()]:
                 self.assertEqual(snapshot(self.dir / out / "src"), snapshot(src))
                 self.assertTrue((self.dir / out / "src/sub/empty").is_dir())
                 self.assertEqual(int((self.dir / out / "src/a.txt").stat().st_mtime), 1_600_000_000, out)
@@ -289,7 +290,7 @@ class Case(unittest.TestCase):
     def test_we_read_archives_of_other_programs(self):
         src = self.tree()
         for ext in ("zip", "7z", "tar"):
-            for name, cmd in (("seven", [SEVEN, "a", self.dir / f"seven.{ext}", src]), ("rs", [RS, "create", self.dir / f"rs.{ext}", src])):
+            for name, cmd in (("seven", [SEVEN, "a", self.dir / f"seven.{ext}", src]), ("rs", [RS, "create", self.dir / f"rs.{ext}", src]))[: 1 + RS.exists()]:
                 r = subprocess.run(list(map(str, cmd)), capture_output=True)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 out = self.dir / (name + "-" + ext)
@@ -335,6 +336,21 @@ class Case(unittest.TestCase):
             self.assertEqual(archive.read_bytes(), before)
             archive.unlink()
         self.assertEqual([p for p in src.rglob("*blood-tmp*")], [])
+
+    def test_changing_keeps_what_is_there(self):
+        # A program in front of a ZIP would be lost.
+        archive = self.dir / "x.bin"
+        for front in (b"MZ" + bytes(5000), b"#!/bin/sh\n"):
+            data = front + zip_bytes([("a", b"a"), ("b", b"b")])
+            archive.write_bytes(data)
+            code, _, err = run("delete", archive, "a")
+            self.assertEqual((code, archive.read_bytes()), (1, data), err)
+        # `tar -r` puts the new version of a file behind the old one.
+        archive.write_bytes(tar_bytes([("f", b"old"), ("g", b"g"), ("f", b"newer")]))
+        code, _, err = run("rename", archive, "g", "h")
+        self.assertEqual(code, 0, err)
+        with tarfile.open(archive) as t:
+            self.assertEqual([(m.name, t.extractfile(m).read()) for m in t], [("f", b"old"), ("h", b"g"), ("f", b"newer")])
 
 
 if __name__ == "__main__":

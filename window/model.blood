@@ -167,6 +167,8 @@ pub struct Opened {
     pub always: bool = false
     /// An archive that this window shows; it is asked about once it is left.
     pub shown: bool = false
+    /// Another program got it, and may save it at any time.
+    pub launched: bool = false
 }
 
 pub enum Dialog {

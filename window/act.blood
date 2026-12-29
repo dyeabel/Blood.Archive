@@ -162,7 +162,9 @@ priv fn question(o: Order, why: str) -> Dialog {
     if why.ends_with("a password is needed") { return .Password { order: o.clone(), wrong: false } }
     if why.ends_with("wrong password") { return .Password { order: o.clone(), wrong: true } }
     let adds = match o.job { .Edit { change, .. } => change is .Add { .. }, _ => false }
-    if why.ends_with(" exists already") && (o.job is .Extract { .. } || adds) { return .Exists { order: o.clone(), name: why[0..why.len() - 15].clone() } }
+    // Windows asks about the name of the archive, but not about the names of its parts.
+    let parts = match o.job { .Create { plan, .. } => plan.part > 0, _ => false }
+    if why.ends_with(" exists already") && (o.job is .Extract { .. } || adds || parts) { return .Exists { order: o.clone(), name: why[0..why.len() - 15].clone() } }
     if why.ends_with("the size limit allows") && o.job is .Extract { .. } | .Unpack { .. } { return .TooLarge { order: o.clone() } }
     .None
 }
@@ -247,7 +249,7 @@ pub fn State.answer(mut s: State, a: Answer) {
                 if files.is_empty() { s.complain("nothing was unpacked"); return }
                 let o = Opened {
                     archive: archive.clone(), password: order.password.clone(), names: order.names, entry: entries[0].clone(), file: files[0].clone(),
-                    can_change: s.can_change(), saved: (0, 0), seen: (0, 0), shown: with is .Inside,
+                    can_change: s.can_change(), saved: (0, 0), seen: (0, 0), shown: with is .Inside, launched: !(with is .Inside),
                 }
                 s.opened.push(o)
                 if with is .Inside { s.start_with(Order { job: .Open { archive: files[0].clone(), entry: entries[0].clone() }, password: order.password.clone() }) } else {
@@ -334,7 +336,7 @@ pub fn State.leave(mut s: State, keep: u64) {
 /// The window should close: is there something to lose?
 priv fn State.leave_window(mut s: State) {
     s.after_quit = false
-    if s.busy || s.opened.any({ o => o.changed && o.can_change }) { s.ask(.Leaving) } else { s.wish(.Quit) }
+    if s.busy || s.opened.any({ o => o.can_change && (o.changed || o.launched) }) { s.ask(.Leaving) } else { s.wish(.Quit) }
 }
 
 // ---- What the user does ----
@@ -587,7 +589,7 @@ pub fn State.chose(mut s: State, then: Then, paths: Vec<str>) {
             // Windows adds only the last part of an ending such as .tar.gz.
             if !std.text.ascii_lower_str(output).ends_with(end) { output = "$output$end" }
             s.dialog = .None
-            s.start_with(Order { job: .Create { inputs: s.inputs.clone(), output, plan: s.plan, replace: true }, password: if s.plan.format is .Zip | .SevenZip | .Rar { s.secret.clone() } else { "" } })
+            s.start_with(Order { job: .Create { inputs: s.inputs.clone(), output, plan: s.plan, replace: s.plan.part == 0 || !can_split(s.plan.format) }, password: if s.plan.format is .Zip | .SevenZip | .Rar { s.secret.clone() } else { "" } })
         },
     }
 }
@@ -640,6 +642,7 @@ priv fn State.accept(mut s: State, other: u64) {
                         o.job = .Edit { archive: archive.clone(), change: .Add { inputs: inputs.clone(), folder: folder.clone(), mode: if other == 1 { .Update } else { .Replace } }, level }
                     }
                 },
+                .Create { inputs, output, plan, .. } => o.job = .Create { inputs: inputs.clone(), output: output.clone(), plan: plan.clone(), replace: true },
                 _ => {},
             }
             s.dialog = .None

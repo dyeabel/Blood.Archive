@@ -136,6 +136,7 @@ Home-made codecs deserve some distrust, so they are checked against programs tha
 ```sh
 bash tests/both.sh             # builds both programs and runs the unit tests
 python -I tests/formats.py     # needs 7-Zip
+python -I tests/hostile.py     # hostile and damaged archives, needs 7-Zip
 python -I tests/writing.py     # needs 7-Zip, and RS.Archive built in the folder next to this one
 python -I tests/window.py      # opens real windows for half a minute
 ```

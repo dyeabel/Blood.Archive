@@ -25,7 +25,11 @@ pub struct Index {
     pub wim: WimIndex
     pub rars: Vec<RarBlock>
     pub path_bytes: u64 = 0
+    /// ZIP: whether a program is in front, which unpacks it.
+    pub front: bool = false
 }
+
+pub fn Index.can_change(x: Index) -> bool { x.format.can_change() && !x.front }
 
 pub linear struct Archive { pub disk: Disk, pub index: Index }
 
@@ -72,7 +76,12 @@ pub fn read_index(d: Disk, path: str, opts: OpenOptions) -> Index needs { Watch,
     let format = format_of(d, path)?
     let x = Index { format, entries: [], warnings: [], password: opts.password.clone(), blocks: [], streams: [], folders: [], rars: [], wim: WimIndex { method: 0, chunk: 0, blobs: [] } }
     match format {
-        .Zip => { x.entries = read_zip(d, opts.names)? },
+        .Zip => {
+            x.entries = read_zip(d, opts.names)?
+            let head = std.bytes.Bytes.new()
+            d.exact(0, 2, mut head)?
+            x.front = u16_at(head.view_of(), 0) != 0x4b50
+        },
         .SevenZip => read_7z(d, mut x)?,
         .Tar => { x.entries = tar_entries(d, format)? },
         .Cab => read_cab(d, mut x, opts.names)?,

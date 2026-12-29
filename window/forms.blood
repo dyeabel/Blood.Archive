@@ -101,10 +101,11 @@ pub fn dialogs(s: State, mut v: ui.View<Msg>, k: Look) {
         },
         .Exists { order, name } => {
             let adding = order.job is .Edit { .. }
-            let buttons: Vec<(str, Msg, bool, bool)> = if adding { [cancel(), ("Only Changed", .Other { at: 1 }, true, false), ("Replace All", .Accept, true, false)] } else { [cancel(), ("Skip Existing", .Other { at: 2 }, true, false), ("Keep Both", .Other { at: 1 }, true, false), ("Replace", .Accept, true, false)] }
+            let creating = order.job is .Create { .. }
+            let buttons: Vec<(str, Msg, bool, bool)> = if creating { [cancel(), ("Replace", .Accept, true, false)] } else if adding { [cancel(), ("Only Changed", .Other { at: 1 }, true, false), ("Replace All", .Accept, true, false)] } else { [cancel(), ("Skip Existing", .Other { at: 2 }, true, false), ("Keep Both", .Other { at: 1 }, true, false), ("Replace", .Accept, true, false)] }
             frame(s, mut v, k, "Files Exist Already", 540.0, buttons) { mut v =>
                 words(mut v, "name", name, 13.0, k.text)
-                words(mut v, "about", if adding { "The archive has this name already, and there may be more. What should happen with them?" } else { "This is there already, and there may be more. Nothing has been changed so far." }, 13.0, k.muted)
+                words(mut v, "about", if creating { "An archive in parts is there already. The new one replaces all of its parts." } else if adding { "The archive has this name already, and there may be more. What should happen with them?" } else { "This is there already, and there may be more. Nothing has been changed so far." }, 13.0, k.muted)
             }
         },
         .TooLarge { .. } => frame(s, mut v, k, "Much Larger than Expected", 480.0, [("Extract Anyway", .Accept, true, false), ("Stop Here", .Close, true, false)]) { mut v =>
@@ -150,7 +151,7 @@ pub fn dialogs(s: State, mut v: ui.View<Msg>, k: Look) {
             }
         },
         .Leaving => frame(s, mut v, k, "Close the Window?", 460.0, [(if s.busy { "Stop and Close" } else { "Close without Saving" }, .Accept, true, true), ("Stay", .Close, true, false)]) { mut v =>
-            words(mut v, "about", if s.busy { "${s.task} is not finished. What is half done will be removed." } else { "A file that you opened from the archive has changes that are not in the archive yet." }, 13.0, k.muted)
+            words(mut v, "about", if s.busy { "${s.task} is not finished. What is half done will be removed." } else { "A file that you opened from the archive may still be open in another program, or have changes that are not in the archive yet. They are lost when you close the window." }, 13.0, k.muted)
         },
         .About => frame(s, mut v, k, "Blood.Archive", 440.0, [("Project Page", .Do { act: .Project }, true, false), ("OK", .Close, true, false)]) { mut v =>
             words(mut v, "v", "Version $VERSION", 13.0, k.text)

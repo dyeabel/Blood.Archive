@@ -10,8 +10,6 @@ VersionInfoVersion={#Version}
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\Blood.Archive
 DisableProgramGroupPage=yes
-; What the user turned off or deleted since then stays so.
-UsePreviousTasks=no
 ArchitecturesAllowed=x64compatible
 MinVersion=10.0
 WizardStyle=modern
@@ -21,8 +19,9 @@ OutputDir=..\out
 OutputBaseFilename=Blood.Archive-v{#Version}-windows-x64-setup
 
 [Tasks]
+; What the user turned off or deleted since the last version stays so: checkedonce leaves a task alone that was done before.
 Name: desktop; Description: "Create a desktop shortcut"; Flags: checkedonce
-Name: explorer; Description: "Add Blood.Archive to the right-click menu of Explorer and to Open with"; Flags: unchecked
+Name: explorer; Description: "Add Blood.Archive to the right-click menu of Explorer and to Open with"; Flags: unchecked checkedonce
 
 [Files]
 Source: "..\blood-archive-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion

@@ -77,12 +77,6 @@ pub fn NewFile.commit(move f: NewFile) needs { Watch, std.sys.Fs } fails { Faile
             let name = if temps.len() == 1 { path.clone() } else { part_name(path, k + 1) }
             std.sys.Fs.rename_os(std.path.OsPath.from_str(temps[k]), std.path.OsPath.from_str(name))?
         }
-        // Parts of an older and longer archive would be taken for parts of this one.
-        let k = temps.len() + 1
-        while temps.len() > 1 && std.sys.Fs.exists(part_name(path, k))? {
-            std.sys.Fs.remove(part_name(path, k))?
-            k += 1
-        }
     } catch {
         e => {
             for t in temps { let _ = try std.sys.Fs.remove(t) }
