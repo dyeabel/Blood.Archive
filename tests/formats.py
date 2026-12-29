@@ -79,10 +79,12 @@ for p in ["a.tar.gz", "b.tgz", "c.tar.bz2", "d.tbz2", "crc64.tar.xz", "crc32.tar
     cases.append((p, work / p, None, more_pax := files | {"in/" + "long " * 40 + "ř.txt": b"abc", "in/hard.txt": b"x"}))
 if shutil.which("zstd"):
     subprocess.run(["zstd", "-q", str(work / "pax.tar"), "-o", str(work / "z.tar.zst")], check=True)
+    in_zst = more_pax
 else:
     # The tar of Windows can write it as well.
     subprocess.run([r"C:\Windows\System32\tar.exe", "--zstd", "-cf", str(work / "z.tar.zst"), "-C", str(work), "in"], check=True)
-cases.append(("tar.zst", work / "z.tar.zst", None, files))
+    in_zst = files
+cases.append(("tar.zst", work / "z.tar.zst", None, in_zst))
 text = files["in/text.txt"]
 (work / "text.txt.gz").write_bytes(gzip.compress(text))
 (work / "text.bz2").write_bytes(bz2.compress(text))
@@ -108,6 +110,7 @@ def run(case):
 
 
 with ThreadPoolExecutor(6) as pool: bad = [r for r in pool.map(run, cases) if r]
+sys.stdout.reconfigure(encoding="utf-8")
 print("\n".join(bad))
 print(f"{len(cases) - len(bad)} of {len(cases)} archives right")
 shutil.rmtree(work, ignore_errors=True)
